@@ -232,10 +232,10 @@ wtop --lang zh list      # 只影响本次调用
 SSH 空闲连接容易被中间 NAT/防火墙悄悄清掉（CERN 的 lxplus 用户也常遇到），所以工具加了两层防护：
 
 1. **自动保活**：如果连接命令是 `ssh ...`，工具会自动补上
-   `-o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes`
-   （30 秒一次探测，连续 3 次无响应才判定断线）。命令里自己写了 `ServerAliveInterval` 就不动；
+   `-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes`
+   （15 秒一次探测，连续 3 次无响应才判定断线；对齐 Android SSHproxy 里 JSch 的 15s/3 设置）。命令里自己写了 `ServerAliveInterval` 就不动；
    不是 ssh 命令也不动。`wtop selftest` 里有对应测试。
-2. **断线自动重连**：ssh 因连接丢失退出（退出码 255）时，等几秒自动重新登录（2s、4s、8s…最多 30s 退避），
+2. **断线自动重连**：ssh 因连接丢失退出（退出码 255）时，等几秒自动重新登录（1s、2s、4s…最多 30s 退避），
    重连后密码/验证码照旧自动填，回到同一个会话。屏幕上会打一行
    `[wtop] 连接断开，N 秒后自动重连（第 N 次）；按 Ctrl+C 可取消。`
 

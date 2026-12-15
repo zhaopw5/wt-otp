@@ -110,8 +110,8 @@ internal static class SelfTest
         Check(!sealedBytes.SequenceEqual(opened), "密文与明文不同");
 
         Console.WriteLine("[7] 防断连：保活参数注入");
-        Check(Program.AugmentKeepAlive("ssh sysu01") == "ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes sysu01", "ssh 命令前补保活参数");
-        Check(Program.AugmentKeepAlive("ssh pezhao@lxplus.cern.ch") == "ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes pezhao@lxplus.cern.ch", "带用户名的 ssh 也补");
+        Check(Program.AugmentKeepAlive("ssh sysu01") == "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes sysu01", "ssh 命令前补保活参数");
+        Check(Program.AugmentKeepAlive("ssh pezhao@lxplus.cern.ch") == "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes pezhao@lxplus.cern.ch", "带用户名的 ssh 也补");
         Check(Program.AugmentKeepAlive("ssh -o ServerAliveInterval=60 x") == "ssh -o ServerAliveInterval=60 x", "用户已设保活时不改动");
         Check(Program.AugmentKeepAlive("cmd.exe /c dir") == "cmd.exe /c dir", "非 ssh 命令原样返回");
 
@@ -127,3 +127,4 @@ internal static class SelfTest
         return 1;
     }
 }
+

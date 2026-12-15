@@ -227,7 +227,8 @@ public static class Program
         Native.SetConsoleTitleW($"wtop - {profile.Name}");
 
         // 防断连 1/2：给 ssh 命令补上保活参数（命令里已显式写 ServerAliveInterval 就不动）。
-        // 空闲连接常被中间 NAT/防火墙悄悄清掉；30 秒一次探测，连续 3 次无响应才判定断线。
+        // 对齐 Android SSHproxy 的做法（JSch: setServerAliveInterval(15000)、countMax(3)）：
+        // 15 秒一次探测、连续 3 次无响应才判定断线——比 30 秒更快发现断线，也更不容易被 NAT/网关清掉。
         var effectiveCommand = AugmentKeepAlive(commandLine);
 
         // 防断连 2/2：ssh 因连接丢失退出（exit 255）时自动重连，密码/验证码照旧自动填。
@@ -241,7 +242,7 @@ public static class Program
         PtyRunner.Debug($"command: {effectiveCommand}  autoReconnect={autoReconnect} maxReconnect={maxReconnect}");
 
         int reconnectCount = 0;
-        int delaySeconds = 2;
+        int delaySeconds = 1;
 
         while (true)
         {
@@ -301,7 +302,7 @@ public static class Program
                 if (wantOtp)
                 {
                     authDone = true; // 登录流程结束，后续输出不再匹配
-                    delaySeconds = 2; // 这一场登录成功，重连退避清零
+                    delaySeconds = 1; // 这一场登录成功，重连退避清零
                     PtyRunner.Debug($"otp prompt detected ({otpDetector.LastMatchedPattern}) -> injecting");
 
                     // 放到后台线程算：如果要等下一个时间窗，绝不能卡住输出转发。
@@ -347,7 +348,7 @@ public static class Program
             return command;
 
         var rest = trimmed.Substring(3).TrimStart();
-        return "ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes " + rest;
+        return "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes " + rest;
     }
 
     private static int CmdPasswd(List<string> args)
