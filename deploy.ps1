@@ -98,6 +98,9 @@ try {
     $s2.IconLocation = "$env:SystemRoot\System32\shell32.dll,3"
     $s2.Description = '用资源管理器打开 wt-otp 所在文件夹'
     $s2.Save()
+
+    # 注意：不在 app\ 里另放快捷方式——实测这台机器上，桌面以外的快捷方式也会触发 SmartScreen。
+    # 能稳定免弹窗的入口是桌面上的 wt-otp.lnk（经 powershell 启动器绕开 ShellExecute）。
     Write-Host "已刷新桌面快捷方式：" -ForegroundColor Green
     Write-Host "  · $lnkLauncher  （启动管理器，经隐藏启动器绕开 SmartScreen）" -ForegroundColor Gray
     Write-Host "  · $lnkFolder  （打开所在文件夹）" -ForegroundColor Gray
@@ -116,6 +119,7 @@ Write-Host "  桌面快捷方式：        $lnkFolder"
 Write-Host ''
 Write-Host '用法：' -ForegroundColor Yellow
 Write-Host "  · 图形界面：双击桌面 wt-otp 快捷方式（或运行 $launcher）" -ForegroundColor Gray
+Write-Host "     不要直接双击 wtop-gui.exe —— 未签名 exe 会被 Windows SmartScreen 拦；桌面快捷方式走隐藏启动器，不弹。" -ForegroundColor Gray
 Write-Host "  · 打开所在文件夹：双击桌面「wt-otp 所在文件夹」快捷方式" -ForegroundColor Gray
 Write-Host "  · 命令行：把 $Target 加入 PATH 后运行 wtop --help" -ForegroundColor Gray
 Write-Host ''

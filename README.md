@@ -95,6 +95,12 @@ CreateProcess 不经过 ShellExecute 的 SmartScreen 检查，所以双击快捷
 **请从桌面 `wt-otp` 快捷方式启动；直接双击 `app\wtop-gui.exe` 仍会弹 SmartScreen**（这是
 ShellExecute 路径，绕不开，除非买受信任的代码签名证书或关闭系统「检查应用和文件」）。
 
+实测补充（Win11 26H2）：这台机器上**桌面以外的快捷方式（如放在 `app\` 里）也会被 SmartScreen 拦**，
+所以能免弹窗的入口就是桌面 `wt-otp.lnk`。如果想连直接双击 `wtop-gui.exe` 也不弹，只能关闭
+「Windows 安全中心 → 应用和浏览器控制 → 基于声誉的保护 → 检查应用和文件」（需要管理员，
+管理员 PowerShell 等效做法：`Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' SmartScreenEnabled Off`）；
+该开关是系统级的，所有未签名/低信誉程序都不再弹这个蓝框，随时可在同一界面重新打开。
+
 `launch-gui.ps1` 由 `deploy.ps1` 自动生成，使用纯 ASCII（Windows PowerShell 5.1 对无 BOM 的
 UTF-8 中文注释会读坏）。
 
