@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>wtop</AssemblyName>
+    <RootNamespace>Wtop</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>false</PublishSingleFile>
+    <EnableDefaultNoneItems>true</EnableDefaultNoneItems>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- gui\ 是独立的 WinForms 项目，不编进命令行工具 -->
+    <Compile Remove="gui\**" />
+    <None Remove="gui\**" />
+    <None Update="locale\*.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- conpty.dll 必须和 wtop.exe 同目录：它按自身模块路径去找旁边的 OpenConsole.exe -->
+    <None Update="runtime\*" CopyToOutputDirectory="PreserveNewest" Link="%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

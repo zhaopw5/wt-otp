@@ -1,0 +1,14 @@
+# 构建产物
+bin/
+obj/
+dist/
+gui/bin/
+gui/obj/
+
+# 部署产物（由 deploy.ps1 从源码发布到 app\）
+app/
+
+# 临时/调试目录
+.tmp-*/
+.dbg-home/
+*.user

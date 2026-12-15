@@ -1,0 +1,253 @@
+# wt-otp —— Windows Terminal 里的 TOTP 自动填充
+
+给 Windows Terminal 加一层「登录自动输入」：首次把 `otpauth://` URI 录进去，
+之后凡是出现 `Verification code:` 之类提示，工具自己算 6 位数字敲进去。
+
+**可选**：再用 `wtop passwd` 存一次登录密码，之后连 `Password:` 提示也自动填。
+默认**不存密码**，只有你显式执行 `wtop passwd` 之后才启用密码自动填充。
+
+## 为什么不是改 Windows Terminal 源码
+
+Windows Terminal 不参与 SSH 认证，认证在它里面的 `ssh.exe`。要自动填码只有一种实现形态：
+**看输出 → 认出提示 → 替你敲数字**。这件事在进程外面做（本工具）和改 WT 源码做效果一样，
+但成本差一个数量级：
+
+| | 本工具 | 改 WT 源码 |
+|---|---|---|
+| 迭代 | 改一行编译几秒 | 每次 30–60 分钟 |
+| 风险 | 只影响自己的连接 | 动终端渲染主路径 |
+| 通用性 | cmd / pwsh / WT 里都能用 | 只在自编译的 WT 里 |
+
+## 工作原理
+
+`wtop ssh <档案>` 不直接跑 ssh，而是：
+
+1. 用 **ConPTY**（伪终端）启动 `ssh`，让 ssh 以为自己在真终端上 —— 否则它会关掉交互式认证，
+   CERN 的 2FA 提示根本不会出现；
+2. 双向转发 I/O：你敲的键进 ssh，ssh 的输出进 Windows Terminal；
+3. 在输出流里做 ASCII 字节级匹配，认出「密码提示」和「验证码提示」（两套独立检测器）；
+4. 密码提示 → 写存好的密码；验证码提示 → 用种子算 RFC 6238 TOTP 写进 ssh 的 stdin；
+5. 顺手处理时间窗：当前 30 秒窗口快过期时，等下一个窗口再算，避免刚填进去就失效。
+
+**编码**：代理会把控制台的**输入代码页和输出代码页都设成 65001（UTF-8）**，退出时还原。
+不设输入代码页的话，`ReadFile` 读控制台输入时 conhost 会按系统默认代码页（中文 Windows 是 936/GBK）
+把字符转成字节，转发给按 UTF-8 解释的 ConPTY/ssh/远端，中文就乱码（英文 ASCII 两种编码相同，不受影响）。
+
+### 为什么自带 `conpty.dll` + `OpenConsole.exe`
+
+`runtime\` 下这两个文件（来自 Windows Terminal 1.25 的 ConPTY 运行时，经本机 node-pty 包取得，
+MIT 许可）让本工具不依赖系统 `conhost.exe`。做法和 Windows Terminal、node-pty 一致：
+优先用自带的 `OpenConsole.exe` 作伪终端宿主，找不到才回退到系统 `CreatePseudoConsole`。
+
+这样做的原因：部分机器（比如本机，OS 26300 而 conhost 26100）系统 conhost 与 OS 版本不一致，
+系统 ConPTY 创建的子进程会以 `0xC0000142`（STATUS_DLL_INIT_FAILED）退出。
+
+两个文件必须和 `wtop.exe` 同目录，`build` 和 `publish` 会自动带过去。
+
+## 安全边界
+
+- 种子与密码都用 **Windows DPAPI**（当前用户密钥）加密后落盘，不是明文；
+- 默认不存密码；只有 `wtop passwd <名称>` 才会保存。不想存了用 `wtop passwd <名称> --clear`；
+- **存了密码后，2FA 实质降级为 1FA**：密码和种子在同一台机器、同一个用户密钥下，
+  机器中招、丢失或被远控，CERN 账号直接失守。这是你主动选择用便利换安全，README 只负责讲清；
+- 自动填密码的固有攻击面更大：任何能让你看到输出的远端主机，打印一句 `Password:`
+  就能骗走你存的密码。所以密码提示的默认匹配词收得很窄（`password:` / `password for` 等），
+  非要改宽请想清楚；
+- CERN 的 Computing Rules 对凭据存储有要求，把密码/种子放本机是否允许，请自己确认；
+- 密码不会写入调试日志（`WTOP_DEBUG_FILE` 里只有提示词与字节数）；
+- **防误注入**：密码每个会话只自动填一次（填错的话 ssh 重试时交还给你手动输）；验证码是登录最后一步，
+  注入后整个会话停止匹配。这样登录后 shell / MOTD 里出现 `password:`、`2FA` 之类普通文字，
+  也不会被当成提示把密码或验证码打进命令行。匹配词也刻意不收裸的 `2fa`、`two factor`。
+
+## 图形界面（推荐）
+
+`wtop-gui.exe` 是配套的 Windows 桌面管理器，和命令行共用同一份档案
+（`%LOCALAPPDATA%\wt-otp`），两边改的东西互通。
+
+- 启动：桌面快捷方式 `wt-otp` / 双击 `myApps\wt-otp\app\wtop-gui.exe` / `wtop gui`
+- **打开所在文件夹**：桌面快捷方式 `wt-otp 所在文件夹`（双击用资源管理器打开安装目录），或主窗口「打开所在文件夹」按钮
+- 主窗口：档案列表（名称、账号、命令、是否存了密码）、当前验证码与剩余秒数
+- **连接**：选中档案点「连接」（或双击）→ 自动在 Windows Terminal 里跑
+  `wtop.exe ssh <名称>`（加到最近的 WT 窗口；没有 WT 窗口时会新开一个）。
+  如果 WT 窗口被最小化或跑到屏幕外，连接前会自动恢复/移回屏幕内并置前，保证你能看到；
+  没有 Windows Terminal 时退回到新控制台窗口
+- **新建/编辑**：粘贴 `otpauth://` URI 会自动解析并填表；密码可留空（不存）、可替换、可清除
+- 删除、复制当前验证码都在主窗口
+- 命令行参数：`wtop-gui --new` 启动即新建；`wtop-gui --edit cern` 启动即编辑；`wtop-gui --connect cern` 启动即连接
+- 连接参数也可以直接走 CLI，例如 `wtop-gui --connect cern`
+
+> 界面是 WinForms，无边框装饰、无第三方皮肤；所有文案走 `locale\*.json`。
+
+### 关于 SmartScreen「Windows 已保护你的电脑」
+
+`wtop-gui.exe` 是自编译、未签名的 exe。Windows 11 的 SmartScreen 对「无法识别的应用」会在
+ShellExecute 路径（双击 exe、指向 exe 的快捷方式）上拦截弹窗；每次重新编译后文件哈希变了，
+还会再弹一次。试过用自签名证书签名——SmartScreen 不认（仍会弹），已弃用。
+
+所以桌面 `wt-otp` 快捷方式**不直接指向 exe**，而是：
+
+```
+wt-otp.lnk → powershell.exe（微软签名，不拦）→ 隐藏启动器 app\launch-gui.ps1
+           → UseShellExecute=false（CreateProcess）启动 wtop-gui.exe
+```
+
+CreateProcess 不经过 ShellExecute 的 SmartScreen 检查，所以双击快捷方式不会再弹窗。
+**请从桌面 `wt-otp` 快捷方式启动；直接双击 `app\wtop-gui.exe` 仍会弹 SmartScreen**（这是
+ShellExecute 路径，绕不开，除非买受信任的代码签名证书或关闭系统「检查应用和文件」）。
+
+`launch-gui.ps1` 由 `deploy.ps1` 自动生成，使用纯 ASCII（Windows PowerShell 5.1 对无 BOM 的
+UTF-8 中文注释会读坏）。
+
+## 用法（命令行）
+
+```powershell
+# 1. 建档（用 otpauth:// URI，或者直接给 BASE32 种子）
+wtop add cern --uri "otpauth://totp/CERN:pezhao?period=30&digits=6&algorithm=SHA1&secret=BASE32XXX&issuer=CERN" `
+              --command "ssh lxplus"
+
+# 2. 看看存了什么
+wtop list
+
+# 3. 直接打印当前验证码（调试用）
+wtop code cern
+
+# 4. 连接：密码你自己打，验证码自动填
+wtop ssh cern
+
+# 5. 可选：存一次密码，之后连 Password: 也自动填（不回显输入）
+wtop passwd cern
+wtop passwd cern --clear     # 清除已存密码，回到只填验证码
+wtop passwd cern --stdin     # 从 stdin 读一行（脚本/测试用）
+
+# 6. 换成任意命令也行
+wtop run cern -- ssh -v lxplus
+
+# 7. 环境自检
+wtop selftest      # 算码/解析/识别/DPAPI 的单元测试
+wtop probe         # 在当前终端里验证 ConPTY 是否可用
+```
+
+首次建档还有种偷懒写法，不用拼 URI：
+
+```powershell
+wtop add cern --secret BASE32XXX --issuer CERN --account pezhao --host lxplus --user pezhao
+```
+
+如果网关的提示语不是英文，可以覆盖默认匹配词：
+
+```powershell
+wtop add cern --secret BASE32XXX --command "ssh lxplus" --patterns "验证码|动态口令"
+```
+
+## 接到 Windows Terminal 里
+
+先 `.\deploy.ps1` 部署到 `myApps\wt-otp\app`（或你 `-Target` 指定的目录），然后在 `settings.json` 的
+`profiles.list` 加一项：
+
+```json
+{
+    "name": "CERN lxplus",
+    "commandline": "\"C:\\Users\\zpw\\Desktop\\myApps\\wt-otp\\app\\wtop.exe\" ssh cern",
+    "startingDirectory": "%USERPROFILE%"
+}
+```
+
+> `%LOCALAPPDATA%` 在 `commandline` 里不会被展开，请换成绝对路径，
+> 或直接把部署目录加进 PATH 后写 `"commandline": "wtop.exe ssh cern"`。
+
+## 编译与部署
+
+```powershell
+dotnet build -c Release
+dotnet run --project .\wtop.csproj -- selftest
+.\deploy.ps1            # 发布 CLI + GUI → 自检 → 复制到 myApps\wt-otp\app → 刷新桌面快捷方式 → 打印全部路径
+```
+
+每次部署会自动刷新两个桌面快捷方式：`wt-otp.lnk`（启动管理器）和
+`wt-otp 所在文件夹.lnk`（用资源管理器打开安装目录），并在结尾打印安装/项目/数据目录。
+
+部署目录只当产物：改代码一律回到本目录，再重新 `deploy.ps1`。
+图形界面是独立项目 `gui\wtop-gui.csproj`，单独编译用 `dotnet build .\gui\wtop-gui.csproj`。
+
+## 目录约定
+
+```
+wt-otp\
+  wtop.csproj          # 单项目，无第三方 NuGet 依赖
+  src\
+    Native.cs          # Win32 P/Invoke
+    Conpty.cs          # ConPTY 宿主选择（自带 OpenConsole → 系统 conhost 回退）
+    PtyRunner.cs       # ConPTY 代理与双向转发
+    Totp.cs            # RFC 4226 / 6238
+    OtpAuthUri.cs      # otpauth:// 解析
+    Dpapi.cs           # DPAPI 封装
+    ProfileStore.cs    # 档案与配置持久化
+    PromptDetector.cs  # 验证码提示识别
+    PtyProbe.cs        # wtop probe 诊断命令
+    I18n.cs            # 取词
+    SelfTest.cs        # RFC 测试向量 + 提示识别 + DPAPI 回环
+    Program.cs         # CLI
+  runtime\
+    conpty.dll         # ConPTY 运行时（与 wtop.exe 同目录）
+    OpenConsole.exe    # 伪终端宿主
+  gui\
+    wtop-gui.csproj    # WinForms 桌面管理器（WinExe，引用 wtop.csproj）
+    Program.cs
+    MainForm.cs
+    ProfileDialog.cs
+  locale\
+    zh.json
+    en.json
+  deploy.ps1
+```
+
+运行时数据（不在源码目录里）：
+
+- 档案：`%LOCALAPPDATA%\wt-otp\profiles\<名称>.bin`（DPAPI 加密）
+- 配置：`%LOCALAPPDATA%\wt-otp\config.json`（只存语言选择）
+
+## 语言开关
+
+两个入口，写的是同一份配置（`%LOCALAPPDATA%\wt-otp\config.json`）：
+
+- **图形界面**：主窗口左上角「语言 / Language」下拉框，选完立即生效并记住；
+- **命令行**：
+
+```powershell
+wtop lang en             # 持久化到 config.json
+wtop --lang zh list      # 只影响本次调用
+```
+
+取词走 `I18n.T(key)`，回退链：当前语言 → `zh` → key 原文。加一门语言 =
+新增 `locale\<lang>.json` + 在 `I18n.SupportedLangs` 加一项，业务代码不动。
+
+## 防断连
+
+SSH 空闲连接容易被中间 NAT/防火墙悄悄清掉（CERN 的 lxplus 用户也常遇到），所以工具加了两层防护：
+
+1. **自动保活**：如果连接命令是 `ssh ...`，工具会自动补上
+   `-o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes`
+   （30 秒一次探测，连续 3 次无响应才判定断线）。命令里自己写了 `ServerAliveInterval` 就不动；
+   不是 ssh 命令也不动。`wtop selftest` 里有对应测试。
+2. **断线自动重连**：ssh 因连接丢失退出（退出码 255）时，等几秒自动重新登录（2s、4s、8s…最多 30s 退避），
+   重连后密码/验证码照旧自动填，回到同一个会话。屏幕上会打一行
+   `[wtop] 连接断开，N 秒后自动重连（第 N 次）；按 Ctrl+C 可取消。`
+
+   只在这一场连接**确实登录过**（填过密码或验证码）时才重连，所以「密码输错」「登录中途 Ctrl+C」不会被当成掉线。
+   正常退出请用 `exit` / `Ctrl+D`；`~.` 也会返回 255，会被当成掉线重连（按 Ctrl+C 取消即可）。
+
+- 开关：编辑器里「高级（可选）」下的「断线自动重连」复选框（档案字段 `AutoReconnect`，默认开）；
+  临时禁用可用环境变量 `WTOP_RECONNECT=0`；`WTOP_RECONNECT_MAX=N` 限制最多重连 N 次（测试用）。
+- 想连"会话里的进程"也一起保住，请在远端用 `tmux`/`screen`（CERN 的 lxplus 可在 `screen` 里跑 `pscreen`）。
+
+## 已知限制
+
+- 只支持 `totp`，不支持 `hotp`；
+- 提示识别默认只认英文关键字（已内置 CERN 的 `Password:` 和 `Your 2nd factor`）；
+  其他提示语用 `--patterns`（验证码）/ `--password-patterns`（密码）覆盖；
+- 鼠标事件不转发进子进程：`vim`、`htop` 之类全屏程序的**键盘**操作正常，但依赖鼠标的交互（鼠标滚动、
+  鼠标选块）用不了，因为为了不让鼠标移动序列灌进输入流，代理会关掉控制台的鼠标输入；
+- `wtop run/ssh` 需要一个真实控制台（Windows Terminal、cmd、pwsh 窗口都行）。
+  在 `wtop` 的 stdin 被重定向成管道的场景下，交互式输入转发不完整 —— 这不是设计用途；
+- 某些全屏 TUI 程序（`vim`、`htop`）若显示异常，直接用系统 ssh 即可，本工具不改变 ssh 本身的行为；
+- 排障：`WTOP_DEBUG_FILE=<文件>` 会把代理内部事件写进该文件。
