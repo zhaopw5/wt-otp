@@ -22,6 +22,7 @@ internal sealed class MainForm : Form
     private readonly Button _btnCopy;
     private readonly Button _btnConnect;
     private readonly Button _btnFolder;
+    private readonly Button _btnLogs;
     private readonly ComboBox _langCombo;
     private readonly Label _lblLang;
     private readonly StatusStrip _status;
@@ -96,8 +97,9 @@ internal sealed class MainForm : Form
         _btnEdit = MakeButton(EditSelected);
         _btnNew = MakeButton(NewProfile);
         _btnFolder = MakeButton(OpenInstallFolder);
-        // RightToLeft 流式布局：先加的靠右，视觉顺序是 打开所在文件夹/新建/编辑/删除/复制/连接
-        right.Controls.AddRange(new Control[] { _btnConnect, _btnCopy, _btnDelete, _btnEdit, _btnNew, _btnFolder });
+        _btnLogs = MakeButton(OpenLogsFolder);
+        // RightToLeft 流式布局：先加的靠右，视觉顺序是 打开所在文件夹/日志/新建/编辑/删除/复制/连接
+        right.Controls.AddRange(new Control[] { _btnConnect, _btnCopy, _btnDelete, _btnEdit, _btnNew, _btnFolder, _btnLogs });
 
         top.Controls.Add(right);
         top.Controls.Add(left);
@@ -119,6 +121,7 @@ internal sealed class MainForm : Form
         {
             ApplyTexts();
             RefreshProfiles();
+            Log.Info("gui", $"manager start: home={ProfileStore.HomeDir} profiles={_list.Items.Count}");
             _timer.Start();
             BeginInvoke(new Action(() =>
             {
@@ -127,7 +130,11 @@ internal sealed class MainForm : Form
                 else if (_editName is { Length: > 0 }) EditByName(_editName);
             }));
         };
-        FormClosed += (_, _) => _timer.Stop();
+        FormClosed += (_, _) =>
+        {
+            _timer.Stop();
+            Log.Info("gui", "manager closed");
+        };
     }
 
     private Button MakeButton(Action onClick)
@@ -161,6 +168,7 @@ internal sealed class MainForm : Form
             _btnCopy.Text = I18n.T("gui.copyCode");
             _btnConnect.Text = I18n.T("gui.connect");
             _btnFolder.Text = I18n.T("gui.openFolder");
+            _btnLogs.Text = I18n.T("gui.openLogs");
 
             _list.Columns[0].Text = I18n.T("gui.col.name");
             _list.Columns[1].Text = I18n.T("gui.col.account");
@@ -269,7 +277,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            GuiLog($"SAVE FAILED: {profile.Name}: {ex}");
+            Log.Error("gui", $"save failed: {profile.Name}: {ex}");
             MessageBox.Show(this, I18n.T("gui.err.saveFailed", ex.Message), I18n.T("gui.errorTitle"),
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return false;
@@ -299,7 +307,7 @@ internal sealed class MainForm : Form
                 if (ans != DialogResult.Yes) return;
             }
             if (!TrySaveProfile(result)) return;
-            try { ProfileStore.Delete(current.Name); } catch (Exception ex) { GuiLog($"DELETE OLD FAILED: {current.Name}: {ex}"); }
+            try { ProfileStore.Delete(current.Name); } catch (Exception ex) { Log.Error("gui", $"delete old failed: {current.Name}: {ex}"); }
         }
         else
         {
@@ -311,8 +319,8 @@ internal sealed class MainForm : Form
         MaybeSyncSharedKey(current, result);
     }
 
-    /// <summary>调试日志写到数据目录的 gui-connect.log（写不了就忽略）。</summary>
-    private static void GuiLog(string message) => ConnectLog("[gui] " + message);
+    /// <summary>管理器的动作日志：写 logs\gui.log。</summary>
+    private static void GuiLog(string message) => Log.Info("gui", message);
 
     /// <summary>
     /// 换了新密钥后，顺手问一下要不要把用同一套旧密钥的其它档案也改掉
@@ -413,6 +421,21 @@ internal sealed class MainForm : Form
         }
     }
 
+    private void OpenLogsFolder()
+    {
+        try
+        {
+            var dir = Log.Dir;
+            Directory.CreateDirectory(dir);
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = false });
+            _statusMsg.Text = I18n.T("gui.openedLogs", dir);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
     private void EditByName(string name)
     {
         for (int i = 0; i < _list.Items.Count; i++)
@@ -427,19 +450,8 @@ internal sealed class MainForm : Form
         }
     }
 
-    private static void ConnectLog(string message)
-    {
-        try
-        {
-            var dir = ProfileStore.HomeDir;
-            Directory.CreateDirectory(dir);
-            File.AppendAllText(Path.Combine(dir, "gui-connect.log"), $"{DateTime.Now:HH:mm:ss.fff} {message}\n");
-        }
-        catch
-        {
-            // 日志失败不影响连接
-        }
-    }
+    // 统一写 logs\gui.log（Log 内部吞掉一切异常，日志失败不影响连接）。
+    private static void ConnectLog(string message) => Log.Info("gui", message);
 
     private void ConnectSelected()
     {

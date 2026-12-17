@@ -1,5 +1,5 @@
 {
-  "help.body": "wtop — TOTP autofill for Windows Terminal\n\nUsage:\n  wtop add <name> --uri \"otpauth://totp/...\" [--command \"ssh lxplus\"]\n  wtop add <name> --secret <BASE32> [--issuer X] [--account Y] [--digits 6] [--period 30]\n  wtop list\n  wtop rm <name>\n  wtop code <name> [--at <unix-seconds>]\n  wtop ssh <name> [extra ssh args]\n  wtop run <name> -- <any command>\n  wtop passwd <name> [--stdin|--clear]\n  wtop gui\n  wtop lang [zh|en]\n  wtop selftest\n  wtop probe\n\nBehavior:\n  · Seeds and password are encrypted with Windows DPAPI and stored in %LOCALAPPDATA%\\wt-otp\\profiles\\\n  · By default only the verification code is filled in; after wtop passwd the password prompt is filled too\n  · Note: storing the password with the seed on one machine turns 2FA into 1FA — decide for yourself\n  · Global flag --lang zh|en affects this invocation only\n\nExamples:\n  wtop add cern --uri \"otpauth://totp/CERN:pezhao?secret=BASE32&issuer=CERN\" --command \"ssh lxplus\"\n  wtop ssh cern\n",
+  "help.body": "wtop — TOTP autofill for Windows Terminal\n\nUsage:\n  wtop add <name> --uri \"otpauth://totp/...\" [--command \"ssh lxplus\"]\n  wtop add <name> --secret <BASE32> [--issuer X] [--account Y] [--digits 6] [--period 30]\n  wtop list\n  wtop rm <name>\n  wtop code <name> [--at <unix-seconds>]\n  wtop ssh <name> [extra ssh args]\n  wtop run <name> -- <any command>\n  wtop passwd <name> [--stdin|--clear]\n  wtop gui\n  wtop lang [zh|en]\n  wtop selftest\n  wtop probe\n\nBehavior:\n  · Seeds and password are encrypted with Windows DPAPI and stored in data\\profiles\\ under the app directory\n  · By default only the verification code is filled in; after wtop passwd the password prompt is filled too\n  · Note: storing the password with the seed on one machine turns 2FA into 1FA — decide for yourself\n  · Global flag --lang zh|en affects this invocation only\n\nExamples:\n  wtop add cern --uri \"otpauth://totp/CERN:pezhao?secret=BASE32&issuer=CERN\" --command \"ssh lxplus\"\n  wtop ssh cern\n",
   "error.unknownVerb": "unknown command: {0}",
   "error.missingName": "missing profile name, e.g. wtop add cern --uri \"otpauth://...\"",
   "error.badName": "profile names may contain only letters, digits, '-' and '_': {0}",
@@ -37,7 +37,9 @@
   "gui.connect": "Connect",
   "gui.copyCode": "Copy code",
   "gui.openFolder": "Open folder",
+  "gui.openLogs": "Logs",
   "gui.openedFolder": "Opened in Explorer: {0}",
+  "gui.openedLogs": "Opened the logs folder: {0}",
   "gui.col.name": "Name",
   "gui.col.account": "Account",
   "gui.col.command": "Command",
@@ -84,6 +86,6 @@
   "gui.dlg.cancel": "Cancel",
   "gui.err.name": "Name may contain only letters, digits, '-' and '_'.",
   "gui.err.secret": "Not a valid Base32 secret: {0}",
-  "gui.err.saveFailed": "Failed to save the profile: {0}\n(The profile was not modified. Logs are in gui-error.log / gui-connect.log in the data directory.)",
+  "gui.err.saveFailed": "Failed to save the profile: {0}\n(The profile was not modified. Logs are in the logs\\ folder of the data directory (gui.log).)",
   "gui.err.badUri": "Cannot parse the otpauth URI: {0}\nCheck that the paste is complete; or clear this field and put the key into \"Secret (Base32)\" instead."
 }

@@ -42,26 +42,16 @@ internal static class Program
 
     private static void LogCrash(Exception? ex)
     {
-        var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {ex}\n\n";
+        var text = ex?.ToString() ?? "null";
+        try { Wtop.Log.Error("gui", "unhandled exception: " + text); } catch { }
         try
         {
-            var dir = ProfileStore.HomeDir;
-            Directory.CreateDirectory(dir);
-            File.AppendAllText(Path.Combine(dir, "gui-error.log"), line);
-            return;
+            File.AppendAllText(Path.Combine(Path.GetTempPath(), "wt-otp-gui-error.log"),
+                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {text}\n\n");
         }
         catch
         {
-            // 数据目录写不了就退到临时目录
-        }
-
-        try
-        {
-            File.AppendAllText(Path.Combine(Path.GetTempPath(), "wt-otp-gui-error.log"), line);
-        }
-        catch
-        {
-            // 日志都写不了就没办法了。
+            // 临时文件也写不了就没办法了；主日志已尝试写 logs\gui.log。
         }
     }
 }

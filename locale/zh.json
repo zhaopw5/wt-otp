@@ -1,5 +1,5 @@
 {
-  "help.body": "wtop — Windows Terminal 里的 TOTP 自动填充\n\n用法：\n  wtop add <名称> --uri \"otpauth://totp/...\" [--command \"ssh lxplus\"]\n  wtop add <名称> --secret <BASE32> [--issuer X] [--account Y] [--digits 6] [--period 30]\n  wtop list\n  wtop rm <名称>\n  wtop code <名称> [--at <unix秒>]\n  wtop ssh <名称> [额外的 ssh 参数]\n  wtop run <名称> -- <任意命令>\n  wtop passwd <名称> [--stdin|--clear]\n  wtop gui\n  wtop lang [zh|en]\n  wtop selftest\n  wtop probe\n\n行为：\n  · 种子和密码都经 Windows DPAPI 加密后存在 %LOCALAPPDATA%\\wt-otp\\profiles\\\n  · 默认只自动填验证码；用 wtop passwd 存了密码后，密码提示也会自动填\n  · 注意：密码与种子同机存放会让双因子退化为单因子，请自行权衡\n  · 全局参数 --lang zh|en 只影响本次调用\n\n示例：\n  wtop add cern --uri \"otpauth://totp/CERN:pezhao?secret=BASE32&issuer=CERN\" --command \"ssh lxplus\"\n  wtop ssh cern\n",
+  "help.body": "wtop — Windows Terminal 里的 TOTP 自动填充\n\n用法：\n  wtop add <名称> --uri \"otpauth://totp/...\" [--command \"ssh lxplus\"]\n  wtop add <名称> --secret <BASE32> [--issuer X] [--account Y] [--digits 6] [--period 30]\n  wtop list\n  wtop rm <名称>\n  wtop code <名称> [--at <unix秒>]\n  wtop ssh <名称> [额外的 ssh 参数]\n  wtop run <名称> -- <任意命令>\n  wtop passwd <名称> [--stdin|--clear]\n  wtop gui\n  wtop lang [zh|en]\n  wtop selftest\n  wtop probe\n\n行为：\n  · 种子和密码都经 Windows DPAPI 加密后存在程序目录的 data\\profiles\\\n  · 默认只自动填验证码；用 wtop passwd 存了密码后，密码提示也会自动填\n  · 注意：密码与种子同机存放会让双因子退化为单因子，请自行权衡\n  · 全局参数 --lang zh|en 只影响本次调用\n\n示例：\n  wtop add cern --uri \"otpauth://totp/CERN:pezhao?secret=BASE32&issuer=CERN\" --command \"ssh lxplus\"\n  wtop ssh cern\n",
   "error.unknownVerb": "未知命令：{0}",
   "error.missingName": "缺少档案名。例如：wtop add cern --uri \"otpauth://...\"",
   "error.badName": "档案名只能用字母、数字、- 和 _：{0}",
@@ -37,7 +37,9 @@
   "gui.connect": "连接",
   "gui.copyCode": "复制验证码",
   "gui.openFolder": "打开所在文件夹",
+  "gui.openLogs": "日志",
   "gui.openedFolder": "已在资源管理器打开：{0}",
+  "gui.openedLogs": "已打开日志文件夹：{0}",
   "gui.col.name": "名称",
   "gui.col.account": "账号",
   "gui.col.command": "命令",
@@ -84,6 +86,6 @@
   "gui.dlg.cancel": "取消",
   "gui.err.name": "名称只能包含字母、数字、- 和 _。",
   "gui.err.secret": "密钥不是合法的 Base32：{0}",
-  "gui.err.saveFailed": "保存档案失败：{0}\n（档案没有被修改；请把这条错误发给我排查。日志在数据目录的 gui-error.log / gui-connect.log。）",
+  "gui.err.saveFailed": "保存档案失败：{0}\n（档案没有被修改；请把这条错误发给我排查。日志在数据目录的 logs\\ 文件夹（gui.log）。）",
   "gui.err.badUri": "双因子链接（otpauth://）解析失败：{0}\n请检查粘贴是否完整；或者清空这一栏，直接在「密钥（Base32）」里填密钥。"
 }

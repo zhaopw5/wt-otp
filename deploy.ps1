@@ -114,6 +114,7 @@ Write-Host '===== 路径 =====' -ForegroundColor Yellow
 Write-Host "  安装目录（软件所在）：$Target"
 Write-Host "  项目目录（源码）：    $projectDir"
 Write-Host "  数据目录（档案/配置）：$dataDir"
+Write-Host "  日志目录（排障用）：  $dataDir\logs"
 Write-Host "  桌面快捷方式：        $lnkLauncher"
 Write-Host "  桌面快捷方式：        $lnkFolder"
 Write-Host ''

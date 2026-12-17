@@ -240,15 +240,18 @@ public static class Program
             maxReconnect = mr;
 
         PtyRunner.Debug($"command: {effectiveCommand}  autoReconnect={autoReconnect} maxReconnect={maxReconnect}");
+        Log.Info("wtop", $"profile={profile.Name} run: cmd=[{effectiveCommand}] autoReconnect={autoReconnect} maxReconnect={maxReconnect} digits={profile.Digits} period={profile.Period} algo={profile.Algorithm} havePassword={(string.IsNullOrEmpty(profile.Password) ? 0 : 1)} secretHead={Log.Head(profile.Secret)}");
 
         int reconnectCount = 0;
         int delaySeconds = 1;
+        bool secondFactorAgain = false;
 
         while (true)
         {
             // 下面这些状态每场连接独立：重连后检测器要重新武装，才能再自动填密码/验证码。
             bool authDone = false;
             bool passwordInjected = false;
+            Log.Info("wtop", $"profile={profile.Name} attempt #{reconnectCount + 1} starting");
 
             using var runner = new PtyRunner();
             var otpDetector = new PromptDetector(profile.Patterns);
@@ -273,7 +276,22 @@ public static class Program
             runner.OnLog = msg => Console.Error.WriteLine("[wtop] " + msg);
             runner.OnOutput = (buffer, count) =>
             {
-                if (authDone) return;
+                if (authDone)
+                {
+                    // 填过验证码之后又出现 “2nd factor / two-factor” 提示 → 多半是种子过期/验证码被拒。
+                    if (!secondFactorAgain)
+                    {
+                        var rest = Encoding.UTF8.GetString(buffer, 0, count);
+                        if (rest.Contains("2nd factor", StringComparison.OrdinalIgnoreCase)
+                            || rest.Contains("two-factor", StringComparison.OrdinalIgnoreCase)
+                            || rest.Contains("two factor", StringComparison.OrdinalIgnoreCase))
+                        {
+                            secondFactorAgain = true;
+                            Log.Warn("wtop", "2nd factor prompt appeared again after OTP injection -> code likely rejected (seed outdated?)");
+                        }
+                    }
+                    return;
+                }
 
                 var chunk = buffer.AsSpan(0, count);
 
@@ -282,10 +300,12 @@ public static class Program
 
                 if (wantPassword)
                 {
+                    var pwdPattern = passwordDetector?.LastMatchedPattern;
                     passwordDetector = null; // 只自动填一次
                     passwordInjected = true;
                     // 注意：密码不写进调试日志。
                     PtyRunner.Debug("password prompt detected -> injecting");
+                    Log.Info("wtop", $"password prompt detected (pattern={pwdPattern}) -> injecting");
                     _ = Task.Run(() =>
                     {
                         try
@@ -295,6 +315,7 @@ public static class Program
                         catch (Exception ex)
                         {
                             Console.Error.WriteLine("[wtop] " + ex.Message);
+                            Log.Error("wtop", $"password inject failed: {ex.Message}");
                         }
                     });
                 }
@@ -304,6 +325,7 @@ public static class Program
                     authDone = true; // 登录流程结束，后续输出不再匹配
                     delaySeconds = 1; // 这一场登录成功，重连退避清零
                     PtyRunner.Debug($"otp prompt detected ({otpDetector.LastMatchedPattern}) -> injecting");
+                    Log.Info("wtop", $"otp prompt detected (pattern={otpDetector.LastMatchedPattern}) -> injecting otp (secretHead={Log.Head(profile.Secret)})");
 
                     // 放到后台线程算：如果要等下一个时间窗，绝不能卡住输出转发。
                     _ = Task.Run(() =>
@@ -316,6 +338,7 @@ public static class Program
                         catch (Exception ex)
                         {
                             Console.Error.WriteLine("[wtop] " + ex.Message);
+                            Log.Error("wtop", $"otp inject failed: {ex.Message}");
                         }
                     });
                 }
@@ -323,6 +346,7 @@ public static class Program
 
             int exitCode = runner.Run(effectiveCommand);
             PtyRunner.Debug($"child exited code={exitCode}");
+            Log.Info("wtop", $"child exited code={exitCode} authDone={authDone} passwordInjected={passwordInjected}");
 
             bool dropped = exitCode == 255 && (authDone || passwordInjected);
             if (!autoReconnect || !dropped) return exitCode;
@@ -331,6 +355,7 @@ public static class Program
             reconnectCount++;
             int wait = Math.Clamp(delaySeconds, 1, 30);
             delaySeconds = Math.Min(delaySeconds * 2, 30);
+            Log.Warn("wtop", $"disconnected (code={exitCode}) -> reconnect #{reconnectCount} in {wait}s (max={maxReconnect})");
 
             Console.Write($"\r\n[wtop] 连接断开，{wait} 秒后自动重连（第 {reconnectCount} 次）；按 Ctrl+C 可取消。\r\n");
             Thread.Sleep(wait * 1000);
