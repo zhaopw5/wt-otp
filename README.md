@@ -285,15 +285,30 @@ wtop --lang zh list      # 只影响本次调用
 SSH 空闲连接容易被中间 NAT/防火墙悄悄清掉（CERN 的 lxplus 用户也常遇到），所以工具加了两层防护：
 
 1. **自动保活**：如果连接命令是 `ssh ...`，工具会自动补上
-   `-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes`
+   `-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=15`
    （15 秒一次探测，连续 3 次无响应才判定断线；对齐 Android SSHproxy 里 JSch 的 15s/3 设置）。命令里自己写了 `ServerAliveInterval` 就不动；
-   不是 ssh 命令也不动。`wtop selftest` 里有对应测试。
+   不是 ssh 命令也不动。`ConnectTimeout=15` 让网络没恢复时重连尝试 15 秒就失败、进入下一次重试（以前要干等 OS 的 ~42 秒）。
+   `wtop selftest` 里有对应测试。
 2. **断线自动重连**：ssh 因连接丢失退出（退出码 255）时，等几秒自动重新登录（1s、2s、4s…最多 30s 退避），
    重连后密码/验证码照旧自动填，回到同一个会话。屏幕上会打一行
    `[wtop] 连接断开，N 秒后自动重连（第 N 次）；按 Ctrl+C 可取消。`
 
-   只在这一场连接**确实登录过**（填过密码或验证码）时才重连，所以「密码输错」「登录中途 Ctrl+C」不会被当成掉线。
+   - 这一场连接**确实登录过**（填过密码或验证码）→ 算掉线，重连；
+   - 只要这个 wtop 会话**曾经登录成功过**（`everHealthy`），后续重连尝试即使因为网络还没恢复而
+     根本没走到输密码/验证码那一步（`authDone=False passwordInjected=False` 但退出码 255），
+     也会按 1→2→4→8→16→30 秒退避**继续重试**，直到网络恢复 —— 以前这种“重连了一次没连上”就直接退出了；
+   - 从没成功登录过的失败（密码输错 / 登录中途退出）不算掉线，不重连。
    正常退出请用 `exit` / `Ctrl+D`；`~.` 也会返回 255，会被当成掉线重连（按 Ctrl+C 取消即可）。
+
+3. **断线取证（写进 `logs\wtop.log`）**：
+   - `ssh: …` —— ssh 自己打出来的报错行原样记下来（`client_loop: send disconnect: Connection reset`、
+     `ssh_dispatch_run_fatal: Connection to 188.184.119.24 port 22: Connection timed out`、
+     `Connection closed by UNKNOWN port 65535` 等），能看出是“被重置”还是“无响应超时”；
+   - `probe at disconnect: lxplus.cern.ch:22=ok/fail/err www.baidu.com:80=…` —— 断线瞬间后台探一下
+     CERN 与外网对照，区分「本机外网断了」还是「只有 CERN 不通」；
+   - `child exited … session=1m49s lastOutput=12s ago everHealthy=True` —— 这一场活了多久、
+     最后有输出是多久前（判断是不是空闲被掐）；
+   - `disconnected (code=255) authDone=… passwordInjected=… everHealthy=… -> reconnect #N in Xs (max=…)` / `exit: not reconnecting (…)`。
 
 - 开关：编辑器里「高级（可选）」下的「断线自动重连」复选框（档案字段 `AutoReconnect`，默认开）；
   临时禁用可用环境变量 `WTOP_RECONNECT=0`；`WTOP_RECONNECT_MAX=N` 限制最多重连 N 次（测试用）。

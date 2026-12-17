@@ -245,12 +245,17 @@ public static class Program
         int reconnectCount = 0;
         int delaySeconds = 1;
         bool secondFactorAgain = false;
+        bool everHealthy = false;
 
         while (true)
         {
             // 下面这些状态每场连接独立：重连后检测器要重新武装，才能再自动填密码/验证码。
+            var attemptStart = DateTime.Now;
+            var lastOutputAt = attemptStart;
             bool authDone = false;
             bool passwordInjected = false;
+            var sshCarry = "";
+            var seenSshLines = new HashSet<string>();
             Log.Info("wtop", $"profile={profile.Name} attempt #{reconnectCount + 1} starting");
 
             using var runner = new PtyRunner();
@@ -276,15 +281,28 @@ public static class Program
             runner.OnLog = msg => Console.Error.WriteLine("[wtop] " + msg);
             runner.OnOutput = (buffer, count) =>
             {
+                lastOutputAt = DateTime.Now;
+                // 把 ssh 自己的报错行（Connection reset / timed out / client_loop / Connection closed 等）
+                // 记进日志，事后能判断掉线是“被重置”还是“超时无响应”。
+                var chunkText = Encoding.UTF8.GetString(buffer, 0, count);
+                var lines = (sshCarry + chunkText).Split('\n');
+                sshCarry = lines[^1].Length <= 300 ? lines[^1] : "";
+                for (int li = 0; li < lines.Length - 1; li++)
+                {
+                    var line = CleanLine(lines[li]);
+                    if (line.Length == 0 || line.Length > 300) continue;
+                    if (IsSshErrorLine(line) && seenSshLines.Add(line))
+                        Log.Warn("wtop", $"ssh: {line}");
+                }
+
                 if (authDone)
                 {
                     // 填过验证码之后又出现 “2nd factor / two-factor” 提示 → 多半是种子过期/验证码被拒。
                     if (!secondFactorAgain)
                     {
-                        var rest = Encoding.UTF8.GetString(buffer, 0, count);
-                        if (rest.Contains("2nd factor", StringComparison.OrdinalIgnoreCase)
-                            || rest.Contains("two-factor", StringComparison.OrdinalIgnoreCase)
-                            || rest.Contains("two factor", StringComparison.OrdinalIgnoreCase))
+                        if (chunkText.Contains("2nd factor", StringComparison.OrdinalIgnoreCase)
+                            || chunkText.Contains("two-factor", StringComparison.OrdinalIgnoreCase)
+                            || chunkText.Contains("two factor", StringComparison.OrdinalIgnoreCase))
                         {
                             secondFactorAgain = true;
                             Log.Warn("wtop", "2nd factor prompt appeared again after OTP injection -> code likely rejected (seed outdated?)");
@@ -346,16 +364,32 @@ public static class Program
 
             int exitCode = runner.Run(effectiveCommand);
             PtyRunner.Debug($"child exited code={exitCode}");
-            Log.Info("wtop", $"child exited code={exitCode} authDone={authDone} passwordInjected={passwordInjected}");
+            var lifetime = DateTime.Now - attemptStart;
+            var sinceOutput = (int)(DateTime.Now - lastOutputAt).TotalSeconds;
+            if (authDone || passwordInjected) everHealthy = true;
+            Log.Info("wtop", $"child exited code={exitCode} authDone={authDone} passwordInjected={passwordInjected} session={(int)lifetime.TotalMinutes}m{lifetime.Seconds}s lastOutput={sinceOutput}s ago everHealthy={everHealthy}");
 
-            bool dropped = exitCode == 255 && (authDone || passwordInjected);
-            if (!autoReconnect || !dropped) return exitCode;
-            if (maxReconnect > 0 && reconnectCount >= maxReconnect) return exitCode;
+            // “掉线”的判定：本场登录过，或这一场之前曾经登录成功（重连尝试中途网络还没恢复时，
+            // 这一场不会出现密码/验证码提示，但会话已经断过一次了——要继续重试，不能一次失败就放弃）。
+            bool dropped = exitCode == 255 && (authDone || passwordInjected || everHealthy);
+            if (!autoReconnect || !dropped)
+            {
+                Log.Info("wtop", $"exit: not reconnecting (code={exitCode} autoReconnect={autoReconnect} dropped={dropped} authDone={authDone} passwordInjected={passwordInjected})");
+                return exitCode;
+            }
+            if (maxReconnect > 0 && reconnectCount >= maxReconnect)
+            {
+                Log.Warn("wtop", $"reconnect limit reached (max={maxReconnect}) -> exit {exitCode}");
+                return exitCode;
+            }
 
             reconnectCount++;
             int wait = Math.Clamp(delaySeconds, 1, 30);
             delaySeconds = Math.Min(delaySeconds * 2, 30);
-            Log.Warn("wtop", $"disconnected (code={exitCode}) -> reconnect #{reconnectCount} in {wait}s (max={maxReconnect})");
+            Log.Warn("wtop", $"disconnected (code={exitCode}) authDone={authDone} passwordInjected={passwordInjected} everHealthy={everHealthy} -> reconnect #{reconnectCount} in {wait}s (max={maxReconnect})");
+
+            // 断线时在后台探一下网络（不挡重连）：区分「本机外网不通」还是「只有 CERN 不通」。
+            _ = Task.Run(() => Log.Warn("wtop", "probe at disconnect: " + ProbeOnDisconnect()));
 
             Console.Write($"\r\n[wtop] 连接断开，{wait} 秒后自动重连（第 {reconnectCount} 次）；按 Ctrl+C 可取消。\r\n");
             Thread.Sleep(wait * 1000);
@@ -373,7 +407,62 @@ public static class Program
             return command;
 
         var rest = trimmed.Substring(3).TrimStart();
-        return "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes " + rest;
+        return "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=15 " + rest;
+    }
+
+    private static readonly string[] SshErrorMarkers =
+    {
+        "client_loop", "ssh_dispatch_run_fatal", "Connection reset", "Connection timed out",
+        "Connection closed", "Connection to ", "Timeout, server", "not responding",
+        "Broken pipe", "Connection refused", "Network is unreachable", "No route to host",
+        "Operation timed out", "Killed by signal",
+    };
+
+    private static bool IsSshErrorLine(string line)
+    {
+        foreach (var m in SshErrorMarkers)
+            if (line.Contains(m, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex AnsiSeqRe =
+        new(@"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][0-9A-Za-z]|\x1b[@-_]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)",
+            System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>去掉终端控制序列（ConPTY 的 ESC 序列等），日志里只留可读文字。</summary>
+    internal static string CleanLine(string s)
+    {
+        s = AnsiSeqRe.Replace(s, "");
+        var sb = new System.Text.StringBuilder(s.Length);
+        foreach (var ch in s)
+            if (ch >= 0x20 && ch != 0x7f) sb.Append(ch);
+        return sb.ToString().Trim();
+    }
+
+    /// <summary>断线时快速探测：CERN lxplus:22 与外网对照（www.baidu.com:80），区分「外网断了」还是「只有 CERN 不通」。</summary>
+    private static string ProbeOnDisconnect()
+    {
+        var parts = new List<string>
+        {
+            "lxplus.cern.ch:22=" + TcpProbe("lxplus.cern.ch", 22),
+            "www.baidu.com:80=" + TcpProbe("www.baidu.com", 80),
+        };
+        return string.Join(" ", parts);
+    }
+
+    private static string TcpProbe(string host, int port)
+    {
+        try
+        {
+            using var c = new System.Net.Sockets.TcpClient();
+            var task = c.ConnectAsync(host, port);
+            if (!task.Wait(5000)) return "timeout(5s)";
+            return c.Connected ? "ok" : "fail";
+        }
+        catch (Exception ex)
+        {
+            return "err(" + (ex.InnerException?.Message ?? ex.Message) + ")";
+        }
     }
 
     private static int CmdPasswd(List<string> args)

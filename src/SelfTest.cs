@@ -110,10 +110,11 @@ internal static class SelfTest
         Check(!sealedBytes.SequenceEqual(opened), "密文与明文不同");
 
         Console.WriteLine("[7] 防断连：保活参数注入");
-        Check(Program.AugmentKeepAlive("ssh sysu01") == "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes sysu01", "ssh 命令前补保活参数");
-        Check(Program.AugmentKeepAlive("ssh pezhao@lxplus.cern.ch") == "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes pezhao@lxplus.cern.ch", "带用户名的 ssh 也补");
+        Check(Program.AugmentKeepAlive("ssh sysu01") == "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=15 sysu01", "ssh 命令前补保活参数（含 ConnectTimeout=15，重连失败不干等 42 秒）");
+        Check(Program.AugmentKeepAlive("ssh pezhao@lxplus.cern.ch") == "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=15 pezhao@lxplus.cern.ch", "带用户名的 ssh 也补");
         Check(Program.AugmentKeepAlive("ssh -o ServerAliveInterval=60 x") == "ssh -o ServerAliveInterval=60 x", "用户已设保活时不改动");
         Check(Program.AugmentKeepAlive("cmd.exe /c dir") == "cmd.exe /c dir", "非 ssh 命令原样返回");
+        Check(Program.CleanLine("\x1b[1t\x1b[c\x1b[?1004h\x1b[0mssh_dispatch_run_fatal: Connection to 188.184.119.24 port 22: Connection timed out\x1b[0m") == "ssh_dispatch_run_fatal: Connection to 188.184.119.24 port 22: Connection timed out", "日志行去掉终端控制序列");
 
         Console.WriteLine("[8] otpauth URI 规范化构建（编辑框保存/链接回显用）");
         var builtUri = OtpAuthUri.Build("CERN", "pezhao", "JBSWY3DPEHPK3PXP", 6, 30, "SHA1");
