@@ -53,6 +53,30 @@ public static class Log
         }
     }
 
-    /// <summary>脱敏：只保留前 6 位（核对自己是不是换成了新种子用）。</summary>
-    public static string Head(string? s) => string.IsNullOrEmpty(s) ? "-" : s.Length <= 6 ? s : s[..6] + "…";
+    /// <summary>脱敏占位符：密钥/密码中间部分用它遮住。</summary>
+    public const char MaskChar = '•';
+
+    /// <summary>
+    /// 脱敏：只露首尾各 keep 位（默认 4），中间全部遮住（长度保持不变，方便看出换没换过、多长）。
+    /// 用于界面、日志、命令行输出，防止截图/日志泄露完整密钥或密码。
+    /// 例：JR4XCS3M...CS3M → JR4X••••••••••••••••••••••••CS3M
+    /// </summary>
+    public static string Mask(string? s, int keep = 4)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        var t = s!;
+        if (t.Length <= keep * 2) return new string(MaskChar, Math.Max(1, t.Length));
+        return t[..keep] + new string(MaskChar, t.Length - keep * 2) + t[^keep..];
+    }
+
+    /// <summary>文本里是否带脱敏占位符（说明这是展示用的脱敏值，而不是用户新贴进来的明文）。</summary>
+    public static bool HasMask(string? s) => !string.IsNullOrEmpty(s) && s!.IndexOf(MaskChar) >= 0;
+
+    /// <summary>把 otpauth 链接里的 secret=… 值脱敏（其余部分原样）。</summary>
+    public static string MaskUri(string? uri)
+    {
+        if (string.IsNullOrEmpty(uri)) return "";
+        return System.Text.RegularExpressions.Regex.Replace(uri!, @"(secret=)([A-Za-z2-7]+)",
+            m => m.Groups[1].Value + Mask(m.Groups[2].Value));
+    }
 }

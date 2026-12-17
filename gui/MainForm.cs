@@ -272,7 +272,7 @@ internal sealed class MainForm : Form
         try
         {
             ProfileStore.Save(profile);
-            GuiLog($"saved: {profile.Name} secretHead={SafeHead(profile.Secret)}");
+            GuiLog($"saved: {profile.Name} secret={Log.Mask(profile.Secret)}");
             return true;
         }
         catch (Exception ex)
@@ -284,8 +284,6 @@ internal sealed class MainForm : Form
         }
     }
 
-    private static string SafeHead(string? s) => string.IsNullOrEmpty(s) ? "-" : s.Length <= 6 ? s : s[..6] + "…";
-
     private void EditSelected()
     {
         var current = SelectedProfile;
@@ -294,7 +292,7 @@ internal sealed class MainForm : Form
 
         using var dlg = new ProfileDialog(current);
         var dr = dlg.ShowDialog(this);
-        GuiLog($"edit dialog closed: result={dr} name={dlg.Result?.Name ?? "<null>"} secretHead={SafeHead(dlg.Result?.Secret)}");
+        GuiLog($"edit dialog closed: result={dr} name={dlg.Result?.Name ?? "<null>"} secret={Log.Mask(dlg.Result?.Secret)}");
         if (dr != DialogResult.OK || dlg.Result is null) return;
 
         var result = dlg.Result;

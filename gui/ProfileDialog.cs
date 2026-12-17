@@ -237,7 +237,9 @@ internal sealed class ProfileDialog : Form
             _txtName.Text = p.Name;
             _txtIssuer.Text = p.Issuer;
             _txtAccount.Text = p.Account;
-            _txtSecret.Text = p.Secret;
+            // 密钥不直接显示明文（防截图泄露）：只露首尾各 4 位，中间遮住。
+            _effectiveSecret = p.Secret;
+            _txtSecret.Text = Log.Mask(p.Secret);
             _numDigits.Value = Math.Clamp(p.Digits, (int)_numDigits.Minimum, (int)_numDigits.Maximum);
             _numPeriod.Value = Math.Clamp(p.Period, (int)_numPeriod.Minimum, (int)_numPeriod.Maximum);
             _cmbAlgo.SelectedIndex = p.Algorithm switch { "SHA256" => 1, "SHA512" => 2, _ => 0 };
@@ -249,7 +251,8 @@ internal sealed class ProfileDialog : Form
 
             // 「双因子链接」一定要填上：按当前真正生效的参数（密钥/签发者/账号/位数/周期/算法）拼出规范 URI。
             // 以前这里没填，编辑框一打开链接是空的（存的 Uri 也从不更新），改完一保存又可能被清空/盖回旧值。
-            _txtUri.Text = OtpAuthUri.Build(p.Issuer, p.Account, p.Secret, p.Digits, p.Period, p.Algorithm);
+            // 链接里的 secret 同样脱敏显示（粘贴/保存的是明文，界面展示一律遮住中间）。
+            _txtUri.Text = Log.MaskUri(OtpAuthUri.Build(p.Issuer, p.Account, p.Secret, p.Digits, p.Period, p.Algorithm));
 
             if (!string.IsNullOrEmpty(p.Password))
             {
@@ -270,24 +273,40 @@ internal sealed class ProfileDialog : Form
 
     private bool _filling;
 
+    /// <summary>当前生效的密钥（脱敏显示时用它；用户直接把密钥栏改成明文时另算）。</summary>
+    private string _effectiveSecret = "";
+
+    /// <summary>当前真正生效的密钥：脱敏显示时取 _effectiveSecret；用户直接改了密钥栏就用栏里的明文。</summary>
+    private string CurrentSecret()
+    {
+        var t = _txtSecret.Text.Trim();
+        if (Log.HasMask(t))
+            return _effectiveSecret.Length > 0 && t == Log.Mask(_effectiveSecret) ? _effectiveSecret : "";
+        return t;
+    }
+
     private void TryFillFromUri()
     {
         if (_filling) return;
         var text = _txtUri.Text.Trim();
         if (text.Length == 0) return;
+        if (Log.HasMask(text)) return; // 脱敏展示中的链接（或改了一半的脱敏文本）不解析
 
         try
         {
             var u = OtpAuthUri.Parse(text);
+            _effectiveSecret = u.Secret;
             _filling = true;
             try
             {
                 if (!string.IsNullOrEmpty(u.Issuer)) _txtIssuer.Text = u.Issuer;
                 if (!string.IsNullOrEmpty(u.Account)) _txtAccount.Text = u.Account;
-                _txtSecret.Text = u.Secret;
+                _txtSecret.Text = Log.Mask(u.Secret);
                 _numDigits.Value = Math.Clamp(u.Digits, (int)_numDigits.Minimum, (int)_numDigits.Maximum);
                 _numPeriod.Value = Math.Clamp(u.Period, (int)_numPeriod.Minimum, (int)_numPeriod.Maximum);
                 _cmbAlgo.SelectedIndex = u.Algorithm switch { "SHA256" => 1, "SHA512" => 2, _ => 0 };
+                // 链接栏马上换成脱敏后的规范链接：刚粘贴的明文密钥不留在界面上。
+                _txtUri.Text = Log.MaskUri(OtpAuthUri.Build(u.Issuer, u.Account, u.Secret, u.Digits, u.Period, u.Algorithm));
             }
             finally
             {
@@ -305,7 +324,7 @@ internal sealed class ProfileDialog : Form
     private void RebuildUriFromFields()
     {
         if (_filling) return;
-        var secret = _txtSecret.Text.Trim();
+        var secret = CurrentSecret();
         if (secret.Length == 0) return;
         byte[] key;
         try { key = Totp.Base32Decode(secret); }
@@ -315,10 +334,10 @@ internal sealed class ProfileDialog : Form
         _filling = true;
         try
         {
-            _txtUri.Text = OtpAuthUri.Build(
+            _txtUri.Text = Log.MaskUri(OtpAuthUri.Build(
                 _txtIssuer.Text.Trim(), _txtAccount.Text.Trim(), secret,
                 (int)_numDigits.Value, (int)_numPeriod.Value,
-                _cmbAlgo.SelectedItem as string ?? Totp.DefaultAlgorithm);
+                _cmbAlgo.SelectedItem as string ?? Totp.DefaultAlgorithm));
         }
         finally
         {
@@ -332,7 +351,7 @@ internal sealed class ProfileDialog : Form
     {
         try
         {
-            var secret = _txtSecret.Text.Trim();
+            var secret = CurrentSecret();
             if (secret.Length == 0) { _lblCode.Text = "—"; return; }
             var key = Totp.Base32Decode(secret);
             if (key.Length == 0) { _lblCode.Text = "—"; return; }
@@ -360,7 +379,7 @@ internal sealed class ProfileDialog : Form
         // 链接栏里如果留着解析不了的文字（比如粘贴不完整），必须明确报错——
         // 绝不能悄悄沿用「密钥」栏里的旧密钥去保存（之前“保存成功但验证码还是旧的”就是这么来的）。
         var uriText = _txtUri.Text.Trim();
-        if (uriText.Length > 0)
+        if (uriText.Length > 0 && !Log.HasMask(uriText)) // 带 mask 的是我们自己的脱敏展示，不算用户输入
         {
             try { _ = OtpAuthUri.Parse(uriText); }
             catch (Exception ex)
@@ -370,7 +389,7 @@ internal sealed class ProfileDialog : Form
             }
         }
 
-        var secretText = _txtSecret.Text.Trim();
+        var secretText = CurrentSecret();
         byte[] key;
         try
         {

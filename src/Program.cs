@@ -255,7 +255,7 @@ public static class Program
             maxReconnect = mr;
 
         PtyRunner.Debug($"command: {baseCommand}  autoReconnect={autoReconnect} maxReconnect={maxReconnect}");
-        Log.Info("wtop", $"profile={profile.Name} run: cmd=[{baseCommand}] autoReconnect={autoReconnect} maxReconnect={maxReconnect} nodeOptimize={nodeOptimize} digits={profile.Digits} period={profile.Period} algo={profile.Algorithm} havePassword={(string.IsNullOrEmpty(profile.Password) ? 0 : 1)} secretHead={Log.Head(profile.Secret)}");
+        Log.Info("wtop", $"profile={profile.Name} run: cmd=[{baseCommand}] autoReconnect={autoReconnect} maxReconnect={maxReconnect} nodeOptimize={nodeOptimize} digits={profile.Digits} period={profile.Period} algo={profile.Algorithm} havePassword={(string.IsNullOrEmpty(profile.Password) ? 0 : 1)} secret={Log.Mask(profile.Secret)}");
 
         int reconnectCount = 0;
         int delaySeconds = 1;
@@ -371,7 +371,7 @@ public static class Program
                     authDone = true; // 登录流程结束，后续输出不再匹配
                     delaySeconds = 1; // 这一场登录成功，重连退避清零
                     PtyRunner.Debug($"otp prompt detected ({otpDetector.LastMatchedPattern}) -> injecting");
-                    Log.Info("wtop", $"otp prompt detected (pattern={otpDetector.LastMatchedPattern}) -> injecting otp (secretHead={Log.Head(profile.Secret)})");
+                    Log.Info("wtop", $"otp prompt detected (pattern={otpDetector.LastMatchedPattern}) -> injecting otp (secret={Log.Mask(profile.Secret)})");
 
                     // 放到后台线程算：如果要等下一个时间窗，绝不能卡住输出转发。
                     _ = Task.Run(() =>

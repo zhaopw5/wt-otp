@@ -121,6 +121,15 @@ internal static class SelfTest
         Check(NodePicker.ExtractDestination("ssh -o Foo=bar pezhao@lxplus.cern.ch") == "pezhao@lxplus.cern.ch", "user@host 目标");
         Check(NodePicker.ExtractDestination("cmd.exe /c dir") is null, "非 ssh 命令返回 null");
 
+        Console.WriteLine("[7c] 敏感信息脱敏（密钥只露首尾各 4 位，中间遮住）");
+        Check(Log.Mask("JBSWY3DPEHPK3PXP") == "JBSW" + new string('•', 8) + "3PXP", "Mask：首尾各 4 位、中间遮住、长度不变");
+        Check(Log.Mask("ABCD") == "••••", "Mask：短于 9 位全部遮住");
+        Check(Log.Mask("") == "", "Mask：空值返回空");
+        Check(Log.HasMask(Log.Mask("JBSWY3DPEHPK3PXP")) && !Log.HasMask("JBSWY3DPEHPK3PXP"), "HasMask 能区分脱敏值/明文");
+        var maskedUri = Log.MaskUri("otpauth://totp/CERN%3Apezhao?period=30&digits=6&algorithm=SHA1&secret=JBSWY3DPEHPK3PXP&issuer=CERN");
+        Check(maskedUri.Contains("secret=JBSW••••••••3PXP") && !maskedUri.Contains("JBSWY3DPEHPK3PXP"), "MaskUri：只遮 secret 值，其余原样");
+        Check(OtpAuthUri.Parse(maskedUri.Replace("JBSW••••••••3PXP", "JBSWY3DPEHPK3PXP")).Secret == "JBSWY3DPEHPK3PXP", "脱敏链接还原明文后可正常解析");
+
         Console.WriteLine("[8] otpauth URI 规范化构建（编辑框保存/链接回显用）");
         var builtUri = OtpAuthUri.Build("CERN", "pezhao", "JBSWY3DPEHPK3PXP", 6, 30, "SHA1");
         Check(builtUri.StartsWith("otpauth://totp/CERN%3Apezhao?secret=JBSWY3DPEHPK3PXP", StringComparison.Ordinal), "Build：label 正确转义、secret 规范化");
