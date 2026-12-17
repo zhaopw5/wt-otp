@@ -82,9 +82,13 @@ public static class ProfileStore
         var dir = Path.Combine(AppContext.BaseDirectory, "data");
         try
         {
-            var newProfiles = Path.Combine(dir, "profiles");
-            if (!Directory.Exists(newProfiles) || !Directory.EnumerateFiles(newProfiles, "*.bin").Any())
+            // 只在“第一次启用 app\data”（目录还不存在）时从旧目录迁移一次。
+            // 不能写成“profiles 为空就迁移”：旧目录里是旧种子，一旦新档案丢失/被清空，
+            // 迁移会把旧种子复活（2026-12-17 踩过：selftest 在 dist 里跑时触发迁移，
+            // 把旧种子带进 dist\data，随后 deploy 的 Copy-Item 又覆盖了 app\data）。
+            if (!Directory.Exists(dir))
             {
+                var newProfiles = Path.Combine(dir, "profiles");
                 var legacy = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "wt-otp",

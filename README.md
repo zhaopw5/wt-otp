@@ -218,6 +218,15 @@ wt-otp\
 
 - 档案：`app\data\profiles\<名称>.bin`（DPAPI 加密）
 - 配置：`app\data\config.json`（只存语言选择）
+- 部署快照：`app\data\backups\profiles-<时间>\` —— 每次 `deploy.ps1` 部署前自动备份当前档案，留最近 5 份。
+- 日志：`app\data\logs\`（见下节）
+
+> **部署不会碰用户数据**（2026-12-17 的教训）：`deploy.ps1` 现在 ① 自检用临时 `WTOP_HOME`；
+> ② 复制时排除 `data` 并删掉 `dist\data`；③ 部署前给 `app\data\profiles` 做快照；
+> ④ 复制后对比档案 SHA256，发现被改动就用快照还原并报错。
+> 当时 `selftest` 在 `dist` 里把旧版 `%LOCALAPPDATA%\wt-otp` 的旧种子“迁移”进 `dist\data`，
+> 随后 `Copy-Item dist\* → app` 覆盖了 `app\data`，把用户刚保存的新种子打回了旧种子。
+> 旧数据目录已改名封存为 `%LOCALAPPDATA%\wt-otp-oldseed-backup`，不再参与迁移。
 
 > 旧版本把数据放在 `%LOCALAPPDATA%\wt-otp`。实测这台机器上管理器（`wtop-gui.exe`）往
 > `%LOCALAPPDATA%` / `%APPDATA%` 写文件会被拒绝（`Access to the path '...\cern.bin' is denied`，
@@ -235,6 +244,7 @@ wt-otp\
 | `logs\gui.log` | 管理器每次启动/编辑/保存/连接 | 打开编辑框时档案的密钥头、对话框结果、保存成功/失败（含异常堆栈）、删除、同步旧密钥、连接命令与 wt.exe 启动结果 |
 | `logs\host.log` | 浏览器插件宿主 | 隧道建立/失败/重启、节点选择、状态变化 |
 | `logs\launcher.log` | 每次双击桌面 `wt-otp` | 启动器是否成功拉起 `wtop-gui.exe`（找不到 exe / 启动失败会写 ERROR） |
+| `logs\deploy.log` | 每次 `deploy.ps1` | 部署是否成功、档案是否被改动（`untouched=True`）、部署前快照名 |
 
 约定：
 

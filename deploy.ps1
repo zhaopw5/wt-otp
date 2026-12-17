@@ -41,15 +41,60 @@ finally {
 }
 
 Write-Host "==> 自检" -ForegroundColor Cyan
-& (Join-Path $distDir 'wtop.exe') selftest
-if ($LASTEXITCODE -ne 0) { throw "自检未通过，已停止部署" }
+# 自检跑在 dist 里：把数据目录临时指到别处，避免 selftest 访问 HomeDir 把档案/迁移带进 dist。
+$selftestHome = Join-Path $env:TEMP "wt-otp-selftest-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+$oldWtopHome = $env:WTOP_HOME
+$env:WTOP_HOME = $selftestHome
+try {
+    & (Join-Path $distDir 'wtop.exe') selftest
+    if ($LASTEXITCODE -ne 0) { throw "自检未通过，已停止部署" }
+} finally {
+    if ($null -eq $oldWtopHome) { Remove-Item Env:WTOP_HOME -ErrorAction SilentlyContinue } else { $env:WTOP_HOME = $oldWtopHome }
+    Remove-Item $selftestHome -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ---- 数据目录保护（app\data 是用户数据，部署绝不能动它）----
+# 教训（2026-12-17）：selftest 曾把旧版 %LOCALAPPDATA%\wt-otp 的档案“迁移”进 dist\data\profiles，
+# 随后的 Copy-Item dist\* → app 把 app\data 里的新种子档案覆盖回了旧种子。
+# 所以：① selftest 用临时 WTOP_HOME；② 复制前删掉 dist\data 且复制时排除 data；
+#       ③ 复制前给档案做快照（app\data\backups，留最近 5 份）；④ 复制后核对档案没被改动，变了就还原并报错。
+if (Test-Path (Join-Path $distDir 'data')) { Remove-Item (Join-Path $distDir 'data') -Recurse -Force -ErrorAction SilentlyContinue }
+
+$profilesDir = Join-Path $Target 'data\profiles'
+$dataBackupDir = Join-Path $Target 'data\backups'
+$snapshotDir = $null
+$profilesBefore = @{}
+if (Test-Path $profilesDir) {
+    Get-ChildItem $profilesDir -Filter '*.bin' -File | ForEach-Object { $profilesBefore[$_.Name] = (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
+    if ($profilesBefore.Count -gt 0) {
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+        $snapshotDir = Join-Path $dataBackupDir "profiles-$stamp"
+        New-Item -ItemType Directory -Path $snapshotDir -Force | Out-Null
+        Copy-Item (Join-Path $profilesDir '*.bin') $snapshotDir -Force
+        Get-ChildItem $dataBackupDir -Directory | Sort-Object Name -Descending | Select-Object -Skip 5 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
 Write-Host "==> 复制到 $Target" -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
-Copy-Item -Path (Join-Path $distDir '*') -Destination $Target -Recurse -Force
+Get-ChildItem $distDir -Force | Where-Object { $_.Name -ne 'data' } | ForEach-Object {
+    Copy-Item -Path $_.FullName -Destination $Target -Recurse -Force
+}
 
 # dist 只是发布中转站，复制完就清掉，避免误双击到过期/中转的 exe
 if (Test-Path $distDir) { Remove-Item $distDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+# 复制后核对：档案文件一个都不许变（变了就用快照还原并报错）
+$changedProfiles = @()
+foreach ($name in $profilesBefore.Keys) {
+    $f = Join-Path $profilesDir $name
+    $now = if (Test-Path $f) { (Get-FileHash $f -Algorithm SHA256).Hash } else { '(missing)' }
+    if ($now -ne $profilesBefore[$name]) { $changedProfiles += $name }
+}
+if ($changedProfiles.Count -gt 0) {
+    if ($snapshotDir) { Copy-Item (Join-Path $snapshotDir '*.bin') $profilesDir -Force }
+    throw "部署后发现档案被改动：$($changedProfiles -join ', ') —— 已用快照 $snapshotDir 还原，请检查 deploy.ps1！"
+}
 
 $cli = Join-Path $Target 'wtop.exe'
 $gui = Join-Path $Target 'wtop-gui.exe'
@@ -168,6 +213,14 @@ try {
 catch {
     Write-Host "创建快捷方式失败（不影响使用）：$($_.Exception.Message)" -ForegroundColor Yellow
 }
+
+# ---- 部署日志（logs\deploy.log） ----
+try {
+    $logDir = Join-Path $Target 'data\logs'
+    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+    $backupName = if ($snapshotDir) { Split-Path $snapshotDir -Leaf } else { '-' }
+    Add-Content -Path (Join-Path $logDir 'deploy.log') -Encoding UTF8 -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') [INFO ] deploy ok: target=$Target profiles=$($profilesBefore.Count) untouched=True backup=$backupName"
+} catch { }
 
 Write-Host ''
 Write-Host '===== 路径 =====' -ForegroundColor Yellow
