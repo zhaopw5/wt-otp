@@ -62,7 +62,7 @@ MIT 许可）让本工具不依赖系统 `conhost.exe`。做法和 Windows Termi
 ## 图形界面（推荐）
 
 `wtop-gui.exe` 是配套的 Windows 桌面管理器，和命令行共用同一份档案
-（`%LOCALAPPDATA%\wt-otp`），两边改的东西互通。
+（`app\data\profiles`，跟程序目录走），两边改的东西互通。
 
 - 启动：桌面快捷方式 `wt-otp` / 双击 `myApps\wt-otp\app\wtop-gui.exe` / `wtop gui`
 - **打开所在文件夹**：桌面快捷方式 `wt-otp 所在文件夹`（双击用资源管理器打开安装目录），或主窗口「打开所在文件夹」按钮
@@ -207,14 +207,20 @@ wt-otp\
   deploy.ps1
 ```
 
-运行时数据（不在源码目录里）：
+运行时数据放在程序自己的 `data\` 目录（`app\data\`，跟着 exe 走，CLI / 管理器 / 浏览器插件宿主都读写这一处）：
 
-- 档案：`%LOCALAPPDATA%\wt-otp\profiles\<名称>.bin`（DPAPI 加密）
-- 配置：`%LOCALAPPDATA%\wt-otp\config.json`（只存语言选择）
+- 档案：`app\data\profiles\<名称>.bin`（DPAPI 加密）
+- 配置：`app\data\config.json`（只存语言选择）
+
+> 旧版本把数据放在 `%LOCALAPPDATA%\wt-otp`。实测这台机器上管理器（`wtop-gui.exe`）往
+> `%LOCALAPPDATA%` / `%APPDATA%` 写文件会被拒绝（`Access to the path '...\cern.bin' is denied`，
+> 而命令行 powershell 写同一个目录又正常），所以改成跟程序目录走；第一次运行时如果 `app\data`
+> 里没有档案，会自动从旧目录 `%LOCALAPPDATA%\wt-otp\profiles` 复制一份（旧数据保留不删）。
+> 也可以用环境变量 `WTOP_HOME` 强制指定数据目录（测试用）。
 
 ## 语言开关
 
-两个入口，写的是同一份配置（`%LOCALAPPDATA%\wt-otp\config.json`）：
+两个入口，写的是同一份配置（`app\data\config.json`）：
 
 - **图形界面**：主窗口左上角「语言 / Language」下拉框，选完立即生效并记住；
 - **命令行**：

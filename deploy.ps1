@@ -24,7 +24,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $projectDir = $PSScriptRoot
 $distDir = Join-Path $projectDir 'dist'
-$dataDir = Join-Path $env:LOCALAPPDATA 'wt-otp'
+$dataDir = Join-Path $Target 'data'   # 数据目录跟程序走（app\data）：CLI/管理器/插件宿主都读写这里
 
 Write-Host "==> 编译命令行工具 ($Configuration)" -ForegroundColor Cyan
 Push-Location $projectDir

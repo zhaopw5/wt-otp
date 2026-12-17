@@ -84,5 +84,6 @@
   "gui.dlg.cancel": "Cancel",
   "gui.err.name": "Name may contain only letters, digits, '-' and '_'.",
   "gui.err.secret": "Not a valid Base32 secret: {0}",
+  "gui.err.saveFailed": "Failed to save the profile: {0}\n(The profile was not modified. Logs are in gui-error.log / gui-connect.log in the data directory.)",
   "gui.err.badUri": "Cannot parse the otpauth URI: {0}\nCheck that the paste is complete; or clear this field and put the key into \"Secret (Base32)\" instead."
 }

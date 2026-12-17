@@ -84,5 +84,6 @@
   "gui.dlg.cancel": "取消",
   "gui.err.name": "名称只能包含字母、数字、- 和 _。",
   "gui.err.secret": "密钥不是合法的 Base32：{0}",
+  "gui.err.saveFailed": "保存档案失败：{0}\n（档案没有被修改；请把这条错误发给我排查。日志在数据目录的 gui-error.log / gui-connect.log。）",
   "gui.err.badUri": "双因子链接（otpauth://）解析失败：{0}\n请检查粘贴是否完整；或者清空这一栏，直接在「密钥（Base32）」里填密钥。"
 }

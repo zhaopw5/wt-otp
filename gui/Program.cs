@@ -42,12 +42,22 @@ internal static class Program
 
     private static void LogCrash(Exception? ex)
     {
+        var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {ex}\n\n";
         try
         {
             var dir = ProfileStore.HomeDir;
             Directory.CreateDirectory(dir);
-            File.AppendAllText(Path.Combine(dir, "gui-error.log"),
-                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {ex}\n\n");
+            File.AppendAllText(Path.Combine(dir, "gui-error.log"), line);
+            return;
+        }
+        catch
+        {
+            // 数据目录写不了就退到临时目录
+        }
+
+        try
+        {
+            File.AppendAllText(Path.Combine(Path.GetTempPath(), "wt-otp-gui-error.log"), line);
         }
         catch
         {

@@ -59,16 +59,49 @@ public static class ProfileStore
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
+    private static readonly Lazy<string> _defaultHome = new(ResolveDefaultHome);
+
     public static string HomeDir
     {
         get
         {
             var custom = Environment.GetEnvironmentVariable("WTOP_HOME");
             if (!string.IsNullOrWhiteSpace(custom)) return custom!;
-            return Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "wt-otp");
+            return _defaultHome.Value;
         }
+    }
+
+    /// <summary>
+    /// 默认数据目录：程序自己的 data\（与 exe 同级）。
+    /// 这样 CLI / 管理器 / 插件宿主读写的都是同一处，而且不依赖 AppData 的写入权限
+    ///（实测本机 管理器 写 %LOCALAPPDATA%\wt-otp 会被拒绝，写程序目录没问题）。
+    /// 第一次运行时如果新目录还没有档案，会把旧数据目录 %LOCALAPPDATA%\wt-otp 里的档案复制过来（不删旧数据）。
+    /// </summary>
+    private static string ResolveDefaultHome()
+    {
+        var dir = Path.Combine(AppContext.BaseDirectory, "data");
+        try
+        {
+            var newProfiles = Path.Combine(dir, "profiles");
+            if (!Directory.Exists(newProfiles) || !Directory.EnumerateFiles(newProfiles, "*.bin").Any())
+            {
+                var legacy = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "wt-otp",
+                    "profiles");
+                if (Directory.Exists(legacy))
+                {
+                    Directory.CreateDirectory(newProfiles);
+                    foreach (var f in Directory.EnumerateFiles(legacy, "*.bin"))
+                        File.Copy(f, Path.Combine(newProfiles, Path.GetFileName(f)), overwrite: true);
+                }
+            }
+        }
+        catch
+        {
+            // 迁移失败不影响：继续用新目录（空档案列表）。
+        }
+        return dir;
     }
 
     public static string ProfilesDir => Path.Combine(HomeDir, "profiles");
@@ -98,9 +131,21 @@ public static class ProfileStore
 
         var target = PathFor(profile.Name);
         var tmp = target + ".tmp";
-        File.WriteAllBytes(tmp, sealedBytes);
-        Array.Clear(sealedBytes);
+        try
+        {
+            File.WriteAllBytes(tmp, sealedBytes);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            // 实测某些环境下在 profiles 目录里“新建文件”会被拒
+            //（Access to the path '...\cern.bin.tmp' is denied），但直接覆盖已存在的档案文件可以。
+            // 退回为直接覆盖写；不是原子写入，但至少能保存成功（失败会继续抛出，由界面弹窗报错）。
+            File.WriteAllBytes(target, sealedBytes);
+            Array.Clear(sealedBytes);
+            return;
+        }
         File.Move(tmp, target, overwrite: true);
+        Array.Clear(sealedBytes);
     }
 
     public static Profile Load(string name)

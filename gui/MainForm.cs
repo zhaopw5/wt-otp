@@ -253,18 +253,41 @@ internal sealed class MainForm : Form
             if (ans != DialogResult.Yes) return;
         }
 
-        ProfileStore.Save(dlg.Result);
+        if (!TrySaveProfile(dlg.Result)) return;
         RefreshProfiles(dlg.Result.Name);
         _statusMsg.Text = I18n.T("gui.saved", dlg.Result.Name);
     }
 
+    /// <summary>保存档案；失败时写日志并弹窗（绝不静默失败——之前“点保存没反应/没生效”就是被吞掉了）。</summary>
+    private bool TrySaveProfile(Profile profile)
+    {
+        try
+        {
+            ProfileStore.Save(profile);
+            GuiLog($"saved: {profile.Name} secretHead={SafeHead(profile.Secret)}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            GuiLog($"SAVE FAILED: {profile.Name}: {ex}");
+            MessageBox.Show(this, I18n.T("gui.err.saveFailed", ex.Message), I18n.T("gui.errorTitle"),
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
+        }
+    }
+
+    private static string SafeHead(string? s) => string.IsNullOrEmpty(s) ? "-" : s.Length <= 6 ? s : s[..6] + "…";
+
     private void EditSelected()
     {
         var current = SelectedProfile;
+        GuiLog($"edit requested: profile={(current?.Name ?? "<null>")}");
         if (current is null) return;
 
         using var dlg = new ProfileDialog(current);
-        if (dlg.ShowDialog(this) != DialogResult.OK || dlg.Result is null) return;
+        var dr = dlg.ShowDialog(this);
+        GuiLog($"edit dialog closed: result={dr} name={dlg.Result?.Name ?? "<null>"} secretHead={SafeHead(dlg.Result?.Secret)}");
+        if (dr != DialogResult.OK || dlg.Result is null) return;
 
         var result = dlg.Result;
         if (!string.Equals(result.Name, current.Name, StringComparison.OrdinalIgnoreCase))
@@ -275,18 +298,21 @@ internal sealed class MainForm : Form
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (ans != DialogResult.Yes) return;
             }
-            ProfileStore.Save(result);
-            ProfileStore.Delete(current.Name);
+            if (!TrySaveProfile(result)) return;
+            try { ProfileStore.Delete(current.Name); } catch (Exception ex) { GuiLog($"DELETE OLD FAILED: {current.Name}: {ex}"); }
         }
         else
         {
-            ProfileStore.Save(result);
+            if (!TrySaveProfile(result)) return;
         }
 
         RefreshProfiles(result.Name);
         _statusMsg.Text = I18n.T("gui.saved", result.Name);
         MaybeSyncSharedKey(current, result);
     }
+
+    /// <summary>调试日志写到数据目录的 gui-connect.log（写不了就忽略）。</summary>
+    private static void GuiLog(string message) => ConnectLog("[gui] " + message);
 
     /// <summary>
     /// 换了新密钥后，顺手问一下要不要把用同一套旧密钥的其它档案也改掉
