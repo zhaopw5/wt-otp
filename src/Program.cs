@@ -229,6 +229,10 @@ public static class Program
         // 防断连 1/2：给 ssh 命令补上保活参数（命令里已显式写 ServerAliveInterval 就不动）。
         // 对齐 Android SSHproxy 的做法（JSch: setServerAliveInterval(15000)、countMax(3)）：
         // 15 秒一次探测、连续 3 次无响应才判定断线——比 30 秒更快发现断线，也更不容易被 NAT/网关清掉。
+        // ConnectTimeout 用 60 秒而不是 15：ProxyJump（sysu01 → lxplus）时 ssh 的 ConnectTimeout 也限制
+        // “banner 交换”等待，而这段等待包含跳板机 lxplus 的整段认证（密码 + 2FA）——实测成功时到密码提示
+        // 就要 2.4~13 秒，15 秒太紧：2026-12-17 17:22 断线后跳板稍慢，6 次重连全在 15 秒被掐死
+        //（Connection timed out during banner exchange）。放宽到 60 秒后，跳板慢也能等到提示完成登录。
         var baseCommand = AugmentKeepAlive(commandLine);
 
         // 实验开关：lxplus 多节点择优 / 重连换节点（档案字段 NodeOptimize；环境变量 WTOP_NODE_OPTIMIZE=1/0 可强制开关，CLI 测试用）。
@@ -320,7 +324,11 @@ public static class Program
                     var line = CleanLine(lines[li]);
                     if (line.Length == 0 || line.Length > 300) continue;
                     if (IsSshErrorLine(line) && seenSshLines.Add(line))
+                    {
                         Log.Warn("wtop", $"ssh: {line}");
+                        if (line.Contains("banner exchange", StringComparison.OrdinalIgnoreCase) && seenSshLines.Add("__banner_hint"))
+                            Log.Warn("wtop", "hint: \"banner exchange\" 超时常见于 ProxyJump 场景——顶层 ssh 的 ConnectTimeout 把跳板机(lxplus)的认证时间也算在内；现 ConnectTimeout=60");
+                    }
                 }
 
                 if (authDone)
@@ -452,7 +460,7 @@ public static class Program
             return command;
 
         var rest = trimmed.Substring(3).TrimStart();
-        return "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=15 " + rest;
+        return "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=60 " + rest;
     }
 
     private static readonly string[] SshErrorMarkers =

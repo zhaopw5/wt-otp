@@ -295,9 +295,9 @@ wtop --lang zh list      # 只影响本次调用
 SSH 空闲连接容易被中间 NAT/防火墙悄悄清掉（CERN 的 lxplus 用户也常遇到），所以工具加了两层防护：
 
 1. **自动保活**：如果连接命令是 `ssh ...`，工具会自动补上
-   `-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=15`
+   `-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=60`
    （15 秒一次探测，连续 3 次无响应才判定断线；对齐 Android SSHproxy 里 JSch 的 15s/3 设置）。命令里自己写了 `ServerAliveInterval` 就不动；
-   不是 ssh 命令也不动。`ConnectTimeout=15` 让网络没恢复时重连尝试 15 秒就失败、进入下一次重试（以前要干等 OS 的 ~42 秒）。
+   不是 ssh 命令也不动。**`ConnectTimeout=60`**：给「TCP 连接 + 初始握手」的宽限。注意 **`ProxyJump`（`sysu01` → `lxplus`）时，ssh 的 ConnectTimeout 也限制 “banner 交换”等待，而这段等待里包含跳板机 lxplus 的整段认证（密码 + 2FA）** —— 实测成功时跑到密码提示就要 2.4~13 秒（2026-12-17 16:26 那次 13.1 秒就差点被 15 秒掐死）；17:22 断线后跳板稍慢，6 次重连全在 15 秒被掐死（`Connection timed out during banner exchange`，每次换的节点都不同——不是节点问题）。所以放宽到 60 秒。日志里出现 banner 超时会额外打一行 `hint:`。
    `wtop selftest` 里有对应测试。
 2. **断线自动重连**：ssh 因连接丢失退出（退出码 255）时，等几秒自动重新登录（1s、2s、4s…最多 30s 退避），
    重连后密码/验证码照旧自动填，回到同一个会话。屏幕上会打一行
