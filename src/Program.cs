@@ -229,7 +229,22 @@ public static class Program
         // 防断连 1/2：给 ssh 命令补上保活参数（命令里已显式写 ServerAliveInterval 就不动）。
         // 对齐 Android SSHproxy 的做法（JSch: setServerAliveInterval(15000)、countMax(3)）：
         // 15 秒一次探测、连续 3 次无响应才判定断线——比 30 秒更快发现断线，也更不容易被 NAT/网关清掉。
-        var effectiveCommand = AugmentKeepAlive(commandLine);
+        var baseCommand = AugmentKeepAlive(commandLine);
+
+        // 实验开关：lxplus 多节点择优 / 重连换节点（档案字段 NodeOptimize；环境变量 WTOP_NODE_OPTIMIZE=1/0 可强制开关，CLI 测试用）。
+        bool nodeOptimize = profile.NodeOptimize;
+        var envNodeOpt = Environment.GetEnvironmentVariable("WTOP_NODE_OPTIMIZE");
+        if (envNodeOpt is "1" or "true" or "on" or "yes") nodeOptimize = true;
+        else if (envNodeOpt is "0" or "false" or "off" or "no") nodeOptimize = false;
+        NodePicker? nodePicker = null;
+        if (nodeOptimize)
+        {
+            nodePicker = NodePicker.Create(baseCommand, out var nodeWhy);
+            if (nodePicker is null)
+                Log.Warn("wtop", $"node-pick: 不适用（{nodeWhy}）-> 用默认 ssh");
+            else
+                Log.Info("wtop", $"node-pick: enabled target={nodePicker.TargetHostName} jump={nodePicker.JumpAlias ?? "-"} override={nodePicker.OverridePattern} first=最快节点 reconnect=换节点");
+        }
 
         // 防断连 2/2：ssh 因连接丢失退出（exit 255）时自动重连，密码/验证码照旧自动填。
         // 只有这一场确实完成过登录（填过密码或验证码）才重连，避免把"密码输错 / Ctrl+C"当成掉线。
@@ -239,8 +254,8 @@ public static class Program
         if (int.TryParse(Environment.GetEnvironmentVariable("WTOP_RECONNECT_MAX"), out var mr) && mr >= 0)
             maxReconnect = mr;
 
-        PtyRunner.Debug($"command: {effectiveCommand}  autoReconnect={autoReconnect} maxReconnect={maxReconnect}");
-        Log.Info("wtop", $"profile={profile.Name} run: cmd=[{effectiveCommand}] autoReconnect={autoReconnect} maxReconnect={maxReconnect} digits={profile.Digits} period={profile.Period} algo={profile.Algorithm} havePassword={(string.IsNullOrEmpty(profile.Password) ? 0 : 1)} secretHead={Log.Head(profile.Secret)}");
+        PtyRunner.Debug($"command: {baseCommand}  autoReconnect={autoReconnect} maxReconnect={maxReconnect}");
+        Log.Info("wtop", $"profile={profile.Name} run: cmd=[{baseCommand}] autoReconnect={autoReconnect} maxReconnect={maxReconnect} nodeOptimize={nodeOptimize} digits={profile.Digits} period={profile.Period} algo={profile.Algorithm} havePassword={(string.IsNullOrEmpty(profile.Password) ? 0 : 1)} secretHead={Log.Head(profile.Secret)}");
 
         int reconnectCount = 0;
         int delaySeconds = 1;
@@ -256,7 +271,20 @@ public static class Program
             bool passwordInjected = false;
             var sshCarry = "";
             var seenSshLines = new HashSet<string>();
-            Log.Info("wtop", $"profile={profile.Name} attempt #{reconnectCount + 1} starting");
+
+            // 节点优化：每次尝试前重新解析候选、并行探测（TCP+SSH banner），首次选最快、重连避开上次用的节点。
+            string attemptCommand = baseCommand;
+            string nodeTag = "";
+            if (nodePicker is not null)
+            {
+                var pick = nodePicker.PickNext();
+                if (pick is not null)
+                {
+                    attemptCommand = nodePicker.BuildCommand(baseCommand, pick);
+                    nodeTag = $" node={pick.Ip}";
+                }
+            }
+            Log.Info("wtop", $"profile={profile.Name} attempt #{reconnectCount + 1} starting{nodeTag}");
 
             using var runner = new PtyRunner();
             var otpDetector = new PromptDetector(profile.Patterns);
@@ -362,7 +390,7 @@ public static class Program
                 }
             };
 
-            int exitCode = runner.Run(effectiveCommand);
+            int exitCode = runner.Run(attemptCommand);
             PtyRunner.Debug($"child exited code={exitCode}");
             var lifetime = DateTime.Now - attemptStart;
             var sinceOutput = (int)(DateTime.Now - lastOutputAt).TotalSeconds;
@@ -372,21 +400,38 @@ public static class Program
             // “掉线”的判定：本场登录过，或这一场之前曾经登录成功（重连尝试中途网络还没恢复时，
             // 这一场不会出现密码/验证码提示，但会话已经断过一次了——要继续重试，不能一次失败就放弃）。
             bool dropped = exitCode == 255 && (authDone || passwordInjected || everHealthy);
-            if (!autoReconnect || !dropped)
+            // 节点优化时：还没成功登录过、且这次连密码/验证码提示都没见到（多半是选中的节点连不上）→ 换下一个节点再试（最多 3 次）。
+            bool nodeAttemptFailure = exitCode == 255 && !authDone && !passwordInjected;
+            bool initialNodeRetry = nodePicker is not null && nodeAttemptFailure && !everHealthy && reconnectCount < 3;
+
+            if (dropped)
+            {
+                if (!autoReconnect)
+                {
+                    Log.Info("wtop", $"exit: autoReconnect disabled (code={exitCode})");
+                    return exitCode;
+                }
+                if (maxReconnect > 0 && reconnectCount >= maxReconnect)
+                {
+                    Log.Warn("wtop", $"reconnect limit reached (max={maxReconnect}) -> exit {exitCode}");
+                    return exitCode;
+                }
+            }
+            else if (initialNodeRetry)
+            {
+                Log.Warn("wtop", $"node-pick: attempt failed before any prompt (code={exitCode}) -> try another node");
+            }
+            else
             {
                 Log.Info("wtop", $"exit: not reconnecting (code={exitCode} autoReconnect={autoReconnect} dropped={dropped} authDone={authDone} passwordInjected={passwordInjected})");
-                return exitCode;
-            }
-            if (maxReconnect > 0 && reconnectCount >= maxReconnect)
-            {
-                Log.Warn("wtop", $"reconnect limit reached (max={maxReconnect}) -> exit {exitCode}");
                 return exitCode;
             }
 
             reconnectCount++;
             int wait = Math.Clamp(delaySeconds, 1, 30);
             delaySeconds = Math.Min(delaySeconds * 2, 30);
-            Log.Warn("wtop", $"disconnected (code={exitCode}) authDone={authDone} passwordInjected={passwordInjected} everHealthy={everHealthy} -> reconnect #{reconnectCount} in {wait}s (max={maxReconnect})");
+            if (initialNodeRetry) wait = 1;
+            Log.Warn("wtop", $"disconnected (code={exitCode}) authDone={authDone} passwordInjected={passwordInjected} everHealthy={everHealthy} -> reconnect #{reconnectCount} in {wait}s (max={maxReconnect})" + (initialNodeRetry ? " [node switch]" : ""));
 
             // 断线时在后台探一下网络（不挡重连）：区分「本机外网不通」还是「只有 CERN 不通」。
             _ = Task.Run(() => Log.Warn("wtop", "probe at disconnect: " + ProbeOnDisconnect()));

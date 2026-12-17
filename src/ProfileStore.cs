@@ -37,6 +37,9 @@ public sealed class Profile
     /// <summary>SSH 因连接丢失退出时是否自动重连（需要这场连接已经登录过）。</summary>
     public bool AutoReconnect { get; set; } = true;
 
+    /// <summary>实验：lxplus 多节点择优 / 重连换节点（见 NodePicker；仅 ssh 命令生效）。</summary>
+    public bool NodeOptimize { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 
     [JsonIgnore]

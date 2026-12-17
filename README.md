@@ -298,7 +298,7 @@ SSH 空闲连接容易被中间 NAT/防火墙悄悄清掉（CERN 的 lxplus 用�
      根本没走到输密码/验证码那一步（`authDone=False passwordInjected=False` 但退出码 255），
      也会按 1→2→4→8→16→30 秒退避**继续重试**，直到网络恢复 —— 以前这种“重连了一次没连上”就直接退出了；
    - 从没成功登录过的失败（密码输错 / 登录中途退出）不算掉线，不重连。
-   正常退出请用 `exit` / `Ctrl+D`；`~.` 也会返回 255，会被当成掉线重连（按 Ctrl+C 取消即可）。
+   正常退出请用 `exit` / `Ctrl+D`；`~.` 主动断开 ssh（本机实测退出码 -1，不会触发重连）。
 
 3. **断线取证（写进 `logs\wtop.log`）**：
    - `ssh: …` —— ssh 自己打出来的报错行原样记下来（`client_loop: send disconnect: Connection reset`、
@@ -313,6 +313,45 @@ SSH 空闲连接容易被中间 NAT/防火墙悄悄清掉（CERN 的 lxplus 用�
 - 开关：编辑器里「高级（可选）」下的「断线自动重连」复选框（档案字段 `AutoReconnect`，默认开）；
   临时禁用可用环境变量 `WTOP_RECONNECT=0`；`WTOP_RECONNECT_MAX=N` 限制最多重连 N 次（测试用）。
 - 想连"会话里的进程"也一起保住，请在远端用 `tmux`/`screen`（CERN 的 lxplus 可在 `screen` 里跑 `pscreen`）。
+
+## 实验开关：lxplus 多节点择优 / 重连换节点（`NodeOptimize`）
+
+`lxplus.cern.ch` 一个域名对应十几个登录节点（实测 15 个 IPv4）。默认 ssh 只是按 DNS 顺序挑一个，不测速，
+掉线重连也还是同一个解析结果。打开这个实验开关后（编辑框「高级（可选）」里的
+「实验：lxplus 多节点择优（连延迟最低的节点）+ 掉线换节点重连（仅 ssh 命令）」，档案字段 `NodeOptimize`；
+环境变量 `WTOP_NODE_OPTIMIZE=1/0` 可强制开/关，CLI 测试用）：
+
+1. **找节点**：对 ssh 命令跑 `ssh -G <目标>`（只读本地配置）——
+   - 有 `ProxyJump`（`sysu01` → `lxplus`）→ 对**跳板机**的域名做 DNS，取全部 IPv4 候选；
+   - 没有 `ProxyJump`（`cern` → `ssh pezhao@lxplus.cern.ch`）→ 对目标域名做 DNS。
+2. **探速**：并行对每个候选做「TCP 连接 :22 + 等 SSH banner」探测（各 1.5 秒超时），按总耗时升序排。
+   这一探能直接看出哪些节点连不上 / 卡在 banner（实测出现过 `188.185.42.214:tcp-timeout`）。
+3. **择优**：首次连耗时最低的那个；**每次重连**都重新解析 + 探测，并**避开上次用的节点**选下一个最快的
+   （只有它一个可用时才复用）。
+4. **怎么固定到那个 IP**：在数据目录 `logs\ssh-node-pick-<pid>.cfg` 写一份临时 ssh 配置 =
+   `Host <别名>`（`HostName <IP>` + `HostKeyAlias <原域名>`）+ 你 `~/.ssh/config` 的原文，然后
+   `ssh -F <临时配置> …`。这样 `Host` 匹配、`known_hosts` 主机键校验（仍按 `lxplus.cern.ch` 查）、
+   `IdentityFile`、`ProxyJump` 等全部保持原样，只有“连到哪个 IP”变了。
+5. **连不上就换**：还没成功登录过时，若某节点连密码/验证码提示都没出现就退出（exit 255，多半是节点连不上）→
+   换下一个节点再试（最多 3 次）。
+6. **回退**：任何一步不适用/失败（非 ssh 命令、ProxyJump 复杂写法、没有 `~/.ssh/config`、DNS 无结果、
+   全部探测失败）→ 写一条 WARN 日志后退回原始 ssh 命令，行为与以前一致。
+
+日志（`logs\wtop.log`）里看这些行对比效果：
+
+```
+node-pick: enabled target=lxplus.cern.ch jump=lxplus override=lxplus first=最快节点 reconnect=换节点
+node-pick: probe lxplus.cern.ch: ok=15/15 [188.184.116.108:461ms, …] fail=[188.185.42.214:tcp-timeout]
+node-pick: choose lxplus=188.185.41.176 (rtt=536ms, #1/15)
+profile=sysu01 attempt #1 starting node=188.185.41.176
+…
+node-pick: probe lxplus.cern.ch: ok=14/15 [...]
+node-pick: switch lxplus 188.185.41.176 -> 137.138.154.90 (rtt=390ms, #1/14; 避开上次用的节点)
+profile=sysu01 attempt #2 starting node=137.138.154.90
+```
+
+注意：`-F` 临时配置是整份复制 `~/.ssh/config` 再在最前面加覆盖块；若 config 里有 `Include`（相对路径在
+`-F` 下会失效）或 `ProxyCommand`，开关会自动退化为默认行为（日志里是 `node-pick: 不适用（…）`）。
 
 ## 已知限制
 

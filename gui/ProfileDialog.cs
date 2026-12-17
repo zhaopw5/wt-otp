@@ -23,6 +23,7 @@ internal sealed class ProfileDialog : Form
     private readonly ComboBox _cmbAlgo = new();
     private readonly CheckBox _chkClear = new();
     private readonly CheckBox _chkReconnect = new();
+    private readonly CheckBox _chkNodeOpt = new();
 
     private readonly Label _lblName = new();
     private readonly Label _lblUri = new();
@@ -38,6 +39,7 @@ internal sealed class ProfileDialog : Form
     private readonly Label _lblPatterns = new();
     private readonly Label _lblPwPatterns = new();
     private readonly Label _lblReconnect = new();
+    private readonly Label _lblNodeOpt = new();
     private readonly Label _lblCode = new();
     private readonly Label _lblCodeCaption = new();
     private readonly System.Windows.Forms.Timer _codeTimer = new();
@@ -145,6 +147,16 @@ internal sealed class ProfileDialog : Form
         table.Controls.Add(_chkReconnect, 1, row);
         row++;
 
+        _chkNodeOpt.AutoSize = true;
+        _chkNodeOpt.Margin = new Padding(0, 0, 0, 4);
+        _lblNodeOpt.AutoSize = true;
+        _lblNodeOpt.Anchor = AnchorStyles.Left | AnchorStyles.Top;
+        _lblNodeOpt.Margin = new Padding(0, 0, 0, 4);
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        table.Controls.Add(_lblNodeOpt, 0, row);
+        table.Controls.Add(_chkNodeOpt, 1, row);
+        row++;
+
         _txtPatterns.PlaceholderText = "verification code|passcode";
         AddRow(_lblPatterns, _txtPatterns);
         _txtPwPatterns.PlaceholderText = "password:|password for";
@@ -208,6 +220,8 @@ internal sealed class ProfileDialog : Form
         _lblAdv.Text = I18n.T("gui.dlg.advanced");
         _lblReconnect.Text = I18n.T("gui.dlg.reconnect");
         _chkReconnect.Text = I18n.T("gui.dlg.reconnectCheck");
+        _lblNodeOpt.Text = I18n.T("gui.dlg.nodeOptimize");
+        _chkNodeOpt.Text = I18n.T("gui.dlg.nodeOptimizeCheck");
         _lblCodeCaption.Text = I18n.T("gui.dlg.code");
         _lblPatterns.Text = I18n.T("gui.dlg.patterns");
         _lblPwPatterns.Text = I18n.T("gui.dlg.pwPatterns");
@@ -231,6 +245,7 @@ internal sealed class ProfileDialog : Form
             _txtPatterns.Text = string.Join("|", p.Patterns);
             _txtPwPatterns.Text = string.Join("|", p.PasswordPatterns);
             _chkReconnect.Checked = p.AutoReconnect;
+            _chkNodeOpt.Checked = p.NodeOptimize;
 
             // 「双因子链接」一定要填上：按当前真正生效的参数（密钥/签发者/账号/位数/周期/算法）拼出规范 URI。
             // 以前这里没填，编辑框一打开链接是空的（存的 Uri 也从不更新），改完一保存又可能被清空/盖回旧值。
@@ -394,6 +409,7 @@ internal sealed class ProfileDialog : Form
             Patterns = SplitList(_txtPatterns.Text),
             PasswordPatterns = SplitList(_txtPwPatterns.Text),
             AutoReconnect = _chkReconnect.Checked,
+            NodeOptimize = _chkNodeOpt.Checked,
         };
 
         // 新输入的密码优先于「清除」勾选：填了新密码就按新密码算，避免勾了清除又填密码时被悄悄清掉。

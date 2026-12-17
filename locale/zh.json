@@ -80,6 +80,8 @@
   "gui.dlg.advanced": "高级（可选）",
   "gui.dlg.reconnect": "防断连",
   "gui.dlg.reconnectCheck": "SSH 掉线后自动重连（密码/验证码照旧自动填）",
+  "gui.dlg.nodeOptimize": "多节点",
+  "gui.dlg.nodeOptimizeCheck": "实验：lxplus 多节点择优（连延迟最低的节点）+ 掉线换节点重连（仅 ssh 命令）",
   "gui.dlg.patterns": "验证码提示词（用 | 分隔）",
   "gui.dlg.pwPatterns": "密码提示词（用 | 分隔）",
   "gui.dlg.save": "保存",

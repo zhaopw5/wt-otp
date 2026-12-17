@@ -80,6 +80,8 @@
   "gui.dlg.advanced": "Advanced (optional)",
   "gui.dlg.reconnect": "Keep-alive",
   "gui.dlg.reconnectCheck": "Reconnect automatically when SSH drops (password/OTP still filled in)",
+  "gui.dlg.nodeOptimize": "Multi-node",
+  "gui.dlg.nodeOptimizeCheck": "Experimental: pick the fastest lxplus node; switch node on reconnect (ssh commands only)",
   "gui.dlg.patterns": "OTP prompt words (| separated)",
   "gui.dlg.pwPatterns": "Password prompt words (| separated)",
   "gui.dlg.save": "Save",

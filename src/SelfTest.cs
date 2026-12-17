@@ -116,6 +116,11 @@ internal static class SelfTest
         Check(Program.AugmentKeepAlive("cmd.exe /c dir") == "cmd.exe /c dir", "非 ssh 命令原样返回");
         Check(Program.CleanLine("\x1b[1t\x1b[c\x1b[?1004h\x1b[0mssh_dispatch_run_fatal: Connection to 188.184.119.24 port 22: Connection timed out\x1b[0m") == "ssh_dispatch_run_fatal: Connection to 188.184.119.24 port 22: Connection timed out", "日志行去掉终端控制序列");
 
+        Console.WriteLine("[7b] 实验：多节点择优（NodePicker 解析 ssh 命令）");
+        Check(NodePicker.ExtractDestination("ssh -o ServerAliveInterval=15 -o ConnectTimeout=15 sysu01") == "sysu01", "从 ssh 选项后取目标 sysu01");
+        Check(NodePicker.ExtractDestination("ssh -o Foo=bar pezhao@lxplus.cern.ch") == "pezhao@lxplus.cern.ch", "user@host 目标");
+        Check(NodePicker.ExtractDestination("cmd.exe /c dir") is null, "非 ssh 命令返回 null");
+
         Console.WriteLine("[8] otpauth URI 规范化构建（编辑框保存/链接回显用）");
         var builtUri = OtpAuthUri.Build("CERN", "pezhao", "JBSWY3DPEHPK3PXP", 6, 30, "SHA1");
         Check(builtUri.StartsWith("otpauth://totp/CERN%3Apezhao?secret=JBSWY3DPEHPK3PXP", StringComparison.Ordinal), "Build：label 正确转义、secret 规范化");
