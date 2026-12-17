@@ -68,6 +68,30 @@ public sealed class OtpAuthUri
     public static string NormalizeSecret(string secret)
         => secret.Replace(" ", "").Replace("-", "").TrimEnd('=').ToUpperInvariant();
 
+    /// <summary>
+    /// 用当前参数拼出规范化的 otpauth:// URI（label = Issuer:Account，query 带 secret/issuer/digits/period/algorithm）。
+    /// 编辑对话框保存时用它保证「链接」永远和真正生效的密钥/参数一致；空密钥返回空串。
+    /// </summary>
+    public static string Build(string? issuer, string? account, string? secret, int digits, int period, string? algorithm)
+    {
+        var normalized = NormalizeSecret(secret ?? "");
+        if (normalized.Length == 0) return "";
+
+        var iss = (issuer ?? "").Trim();
+        var acc = (account ?? "").Trim();
+        var label = iss.Length > 0 && acc.Length > 0 ? $"{iss}:{acc}" : (iss.Length > 0 ? iss : acc);
+        var algo = Totp.NormalizeAlgorithm(algorithm);
+
+        var sb = new StringBuilder();
+        sb.Append("otpauth://totp/").Append(Uri.EscapeDataString(label));
+        sb.Append("?secret=").Append(normalized);
+        if (iss.Length > 0) sb.Append("&issuer=").Append(Uri.EscapeDataString(iss));
+        sb.Append("&algorithm=").Append(algo);
+        sb.Append("&digits=").Append(digits);
+        sb.Append("&period=").Append(period);
+        return sb.ToString();
+    }
+
     private static Dictionary<string, string> ParseQuery(string query)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

@@ -49,6 +49,8 @@
   "gui.empty": "No profiles yet. Click New to add one.",
   "gui.saved": "Saved: {0}",
   "gui.deleted": "Deleted: {0}",
+  "gui.synced": "Synced: {0}",
+  "gui.confirmSyncKey": "These profiles also use the same old key: {0}. Update them to the new key too? (their commands, passwords, etc. stay unchanged)",
   "gui.connected": "Opened session in a new tab: {0}",
   "gui.connectFailed": "Failed to open terminal: {0}",
   "gui.copied": "Copied code {0}",
@@ -67,6 +69,8 @@
   "gui.dlg.digits": "Digits",
   "gui.dlg.period": "Period (s)",
   "gui.dlg.algorithm": "Algorithm",
+  "gui.dlg.code": "Current code (compare with Aegis)",
+  "gui.dlg.codeValue": "{0} ({1}s left)",
   "gui.dlg.command": "Connect command",
   "gui.dlg.password": "Login password",
   "gui.dlg.passwordSavedHint": "Saved; leave blank to keep",
@@ -79,5 +83,6 @@
   "gui.dlg.save": "Save",
   "gui.dlg.cancel": "Cancel",
   "gui.err.name": "Name may contain only letters, digits, '-' and '_'.",
-  "gui.err.secret": "Not a valid Base32 secret: {0}"
+  "gui.err.secret": "Not a valid Base32 secret: {0}",
+  "gui.err.badUri": "Cannot parse the otpauth URI: {0}\nCheck that the paste is complete; or clear this field and put the key into \"Secret (Base32)\" instead."
 }

@@ -38,6 +38,9 @@ internal sealed class ProfileDialog : Form
     private readonly Label _lblPatterns = new();
     private readonly Label _lblPwPatterns = new();
     private readonly Label _lblReconnect = new();
+    private readonly Label _lblCode = new();
+    private readonly Label _lblCodeCaption = new();
+    private readonly System.Windows.Forms.Timer _codeTimer = new();
     private readonly Button _btnSave = new();
     private readonly Button _btnCancel = new();
 
@@ -109,6 +112,10 @@ internal sealed class ProfileDialog : Form
         _cmbAlgo.Width = 120;
         AddRow(_lblAlgorithm, _cmbAlgo);
 
+        // 实时算码预览：改完密钥/链接就能一眼核对是不是和 Aegis 上的一致，不用先保存再试登录。
+        _lblCode.AutoSize = true;
+        AddRow(_lblCodeCaption, _lblCode);
+
         _txtCommand.PlaceholderText = "ssh lxplus";
         AddRow(_lblCommand, _txtCommand);
 
@@ -166,6 +173,18 @@ internal sealed class ProfileDialog : Form
         AcceptButton = _btnSave;
         CancelButton = _btnCancel;
 
+        // 字段 ↔ 链接 双向同步：改密钥/参数/签发者/账号，链接跟着重算；改链接，字段自动填。
+        foreach (var tb in new[] { _txtSecret, _txtIssuer, _txtAccount })
+            tb.TextChanged += (_, _) => RebuildUriFromFields();
+        _numDigits.ValueChanged += (_, _) => RebuildUriFromFields();
+        _numPeriod.ValueChanged += (_, _) => RebuildUriFromFields();
+        _cmbAlgo.SelectedIndexChanged += (_, _) => RebuildUriFromFields();
+
+        _codeTimer.Interval = 500;
+        _codeTimer.Tick += (_, _) => UpdateCodePreview();
+        _codeTimer.Start();
+        FormClosed += (_, _) => _codeTimer.Stop();
+
         if (existing is not null) LoadExisting(existing);
 
         ApplyTexts();
@@ -189,6 +208,7 @@ internal sealed class ProfileDialog : Form
         _lblAdv.Text = I18n.T("gui.dlg.advanced");
         _lblReconnect.Text = I18n.T("gui.dlg.reconnect");
         _chkReconnect.Text = I18n.T("gui.dlg.reconnectCheck");
+        _lblCodeCaption.Text = I18n.T("gui.dlg.code");
         _lblPatterns.Text = I18n.T("gui.dlg.patterns");
         _lblPwPatterns.Text = I18n.T("gui.dlg.pwPatterns");
         _btnSave.Text = I18n.T("gui.dlg.save");
@@ -197,27 +217,40 @@ internal sealed class ProfileDialog : Form
 
     private void LoadExisting(Profile p)
     {
-        _txtName.Text = p.Name;
-        _txtIssuer.Text = p.Issuer;
-        _txtAccount.Text = p.Account;
-        _txtSecret.Text = p.Secret;
-        _numDigits.Value = Math.Clamp(p.Digits, (int)_numDigits.Minimum, (int)_numDigits.Maximum);
-        _numPeriod.Value = Math.Clamp(p.Period, (int)_numPeriod.Minimum, (int)_numPeriod.Maximum);
-        _cmbAlgo.SelectedIndex = p.Algorithm switch { "SHA256" => 1, "SHA512" => 2, _ => 0 };
-        _txtCommand.Text = p.Command ?? p.BuildDefaultCommand();
-        _txtPatterns.Text = string.Join("|", p.Patterns);
-        _txtPwPatterns.Text = string.Join("|", p.PasswordPatterns);
-        _chkReconnect.Checked = p.AutoReconnect;
+        _filling = true;
+        try
+        {
+            _txtName.Text = p.Name;
+            _txtIssuer.Text = p.Issuer;
+            _txtAccount.Text = p.Account;
+            _txtSecret.Text = p.Secret;
+            _numDigits.Value = Math.Clamp(p.Digits, (int)_numDigits.Minimum, (int)_numDigits.Maximum);
+            _numPeriod.Value = Math.Clamp(p.Period, (int)_numPeriod.Minimum, (int)_numPeriod.Maximum);
+            _cmbAlgo.SelectedIndex = p.Algorithm switch { "SHA256" => 1, "SHA512" => 2, _ => 0 };
+            _txtCommand.Text = p.Command ?? p.BuildDefaultCommand();
+            _txtPatterns.Text = string.Join("|", p.Patterns);
+            _txtPwPatterns.Text = string.Join("|", p.PasswordPatterns);
+            _chkReconnect.Checked = p.AutoReconnect;
 
-        if (!string.IsNullOrEmpty(p.Password))
-        {
-            _chkClear.Visible = true;
-            _txtPassword.PlaceholderText = I18n.T("gui.dlg.passwordSavedHint");
+            // 「双因子链接」一定要填上：按当前真正生效的参数（密钥/签发者/账号/位数/周期/算法）拼出规范 URI。
+            // 以前这里没填，编辑框一打开链接是空的（存的 Uri 也从不更新），改完一保存又可能被清空/盖回旧值。
+            _txtUri.Text = OtpAuthUri.Build(p.Issuer, p.Account, p.Secret, p.Digits, p.Period, p.Algorithm);
+
+            if (!string.IsNullOrEmpty(p.Password))
+            {
+                _chkClear.Visible = true;
+                _txtPassword.PlaceholderText = I18n.T("gui.dlg.passwordSavedHint");
+            }
+            else
+            {
+                _chkClear.Visible = false;
+            }
         }
-        else
+        finally
         {
-            _chkClear.Visible = false;
+            _filling = false;
         }
+        UpdateCodePreview();
     }
 
     private bool _filling;
@@ -232,17 +265,71 @@ internal sealed class ProfileDialog : Form
         {
             var u = OtpAuthUri.Parse(text);
             _filling = true;
-            if (!string.IsNullOrEmpty(u.Issuer)) _txtIssuer.Text = u.Issuer;
-            if (!string.IsNullOrEmpty(u.Account)) _txtAccount.Text = u.Account;
-            _txtSecret.Text = u.Secret;
-            _numDigits.Value = Math.Clamp(u.Digits, (int)_numDigits.Minimum, (int)_numDigits.Maximum);
-            _numPeriod.Value = Math.Clamp(u.Period, (int)_numPeriod.Minimum, (int)_numPeriod.Maximum);
-            _cmbAlgo.SelectedIndex = u.Algorithm switch { "SHA256" => 1, "SHA512" => 2, _ => 0 };
-            _filling = false;
+            try
+            {
+                if (!string.IsNullOrEmpty(u.Issuer)) _txtIssuer.Text = u.Issuer;
+                if (!string.IsNullOrEmpty(u.Account)) _txtAccount.Text = u.Account;
+                _txtSecret.Text = u.Secret;
+                _numDigits.Value = Math.Clamp(u.Digits, (int)_numDigits.Minimum, (int)_numDigits.Maximum);
+                _numPeriod.Value = Math.Clamp(u.Period, (int)_numPeriod.Minimum, (int)_numPeriod.Maximum);
+                _cmbAlgo.SelectedIndex = u.Algorithm switch { "SHA256" => 1, "SHA512" => 2, _ => 0 };
+            }
+            finally
+            {
+                _filling = false;
+            }
         }
         catch
         {
-            // 用户还在输入中间的半截 URI，解析失败忽略即可。
+            // 用户还在输入中间的半截 URI，解析失败先忽略；保存时会再校验并明确报错（不会悄悄沿用旧密钥）。
+        }
+        UpdateCodePreview();
+    }
+
+    /// <summary>改了密钥/参数/签发者/账号时，重算「双因子链接」栏，保证链接和实际生效值一致。</summary>
+    private void RebuildUriFromFields()
+    {
+        if (_filling) return;
+        var secret = _txtSecret.Text.Trim();
+        if (secret.Length == 0) return;
+        byte[] key;
+        try { key = Totp.Base32Decode(secret); }
+        catch { return; } // 密钥还没输完/不合法，先别动链接
+        if (key.Length == 0) return;
+
+        _filling = true;
+        try
+        {
+            _txtUri.Text = OtpAuthUri.Build(
+                _txtIssuer.Text.Trim(), _txtAccount.Text.Trim(), secret,
+                (int)_numDigits.Value, (int)_numPeriod.Value,
+                _cmbAlgo.SelectedItem as string ?? Totp.DefaultAlgorithm);
+        }
+        finally
+        {
+            _filling = false;
+        }
+        UpdateCodePreview();
+    }
+
+    /// <summary>实时显示当前参数算出的 6 位验证码（和 Aegis 对照用）。</summary>
+    private void UpdateCodePreview()
+    {
+        try
+        {
+            var secret = _txtSecret.Text.Trim();
+            if (secret.Length == 0) { _lblCode.Text = "—"; return; }
+            var key = Totp.Base32Decode(secret);
+            if (key.Length == 0) { _lblCode.Text = "—"; return; }
+            var digits = (int)_numDigits.Value;
+            var period = (int)_numPeriod.Value;
+            var algo = _cmbAlgo.SelectedItem as string ?? Totp.DefaultAlgorithm;
+            var code = Totp.Now(key, digits, period, algo);
+            _lblCode.Text = I18n.T("gui.dlg.codeValue", code, Totp.SecondsRemaining(period));
+        }
+        catch
+        {
+            _lblCode.Text = "—";
         }
     }
 
@@ -253,6 +340,19 @@ internal sealed class ProfileDialog : Form
         {
             Warn(I18n.T("gui.err.name"));
             return;
+        }
+
+        // 链接栏里如果留着解析不了的文字（比如粘贴不完整），必须明确报错——
+        // 绝不能悄悄沿用「密钥」栏里的旧密钥去保存（之前“保存成功但验证码还是旧的”就是这么来的）。
+        var uriText = _txtUri.Text.Trim();
+        if (uriText.Length > 0)
+        {
+            try { _ = OtpAuthUri.Parse(uriText); }
+            catch (Exception ex)
+            {
+                Warn(I18n.T("gui.err.badUri", ex.Message));
+                return;
+            }
         }
 
         var secretText = _txtSecret.Text.Trim();
@@ -272,16 +372,24 @@ internal sealed class ProfileDialog : Form
             return;
         }
 
+        var issuer = _txtIssuer.Text.Trim();
+        var account = _txtAccount.Text.Trim();
+        var secret = OtpAuthUri.NormalizeSecret(secretText);
+        var digits = (int)_numDigits.Value;
+        var period = (int)_numPeriod.Value;
+        var algorithm = _cmbAlgo.SelectedItem as string ?? Totp.DefaultAlgorithm;
+
         var profile = new Profile
         {
             Name = name,
-            Uri = SafeUriText(),
-            Issuer = _txtIssuer.Text.Trim(),
-            Account = _txtAccount.Text.Trim(),
-            Secret = OtpAuthUri.NormalizeSecret(secretText),
-            Digits = (int)_numDigits.Value,
-            Period = (int)_numPeriod.Value,
-            Algorithm = _cmbAlgo.SelectedItem as string ?? Totp.DefaultAlgorithm,
+            // 保存的链接永远用字段重算一遍：和实际生效的密钥/参数严格一致，不会过期、不会被清空。
+            Uri = OtpAuthUri.Build(issuer, account, secret, digits, period, algorithm),
+            Issuer = issuer,
+            Account = account,
+            Secret = secret,
+            Digits = digits,
+            Period = period,
+            Algorithm = algorithm,
             Command = NullIfBlank(_txtCommand.Text),
             Patterns = SplitList(_txtPatterns.Text),
             PasswordPatterns = SplitList(_txtPwPatterns.Text),
@@ -308,21 +416,6 @@ internal sealed class ProfileDialog : Form
         Result = profile;
         DialogResult = DialogResult.OK;
         Close();
-    }
-
-    private string SafeUriText()
-    {
-        var text = _txtUri.Text.Trim();
-        if (text.Length == 0) return "";
-        try
-        {
-            _ = OtpAuthUri.Parse(text);
-            return text;
-        }
-        catch
-        {
-            return "";
-        }
     }
 
     private static string? NullIfBlank(string s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();

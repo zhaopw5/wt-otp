@@ -49,6 +49,8 @@
   "gui.empty": "还没有档案，点「新建」添加一个。",
   "gui.saved": "已保存：{0}",
   "gui.deleted": "已删除：{0}",
+  "gui.synced": "已同步更新：{0}",
+  "gui.confirmSyncKey": "这些档案用的也是同一套旧密钥：{0}。要不要一起更新成新密钥？（它们的命令、密码等保持不变）",
   "gui.connected": "已在新标签页打开会话：{0}",
   "gui.connectFailed": "打开终端失败：{0}",
   "gui.copied": "已复制验证码 {0}",
@@ -67,6 +69,8 @@
   "gui.dlg.digits": "位数",
   "gui.dlg.period": "周期（秒）",
   "gui.dlg.algorithm": "算法",
+  "gui.dlg.code": "当前验证码（对照 Aegis）",
+  "gui.dlg.codeValue": "{0}（剩 {1} 秒）",
   "gui.dlg.command": "连接命令",
   "gui.dlg.password": "登录密码",
   "gui.dlg.passwordSavedHint": "已保存；留空表示不修改",
@@ -79,5 +83,6 @@
   "gui.dlg.save": "保存",
   "gui.dlg.cancel": "取消",
   "gui.err.name": "名称只能包含字母、数字、- 和 _。",
-  "gui.err.secret": "密钥不是合法的 Base32：{0}"
+  "gui.err.secret": "密钥不是合法的 Base32：{0}",
+  "gui.err.badUri": "双因子链接（otpauth://）解析失败：{0}\n请检查粘贴是否完整；或者清空这一栏，直接在「密钥（Base32）」里填密钥。"
 }

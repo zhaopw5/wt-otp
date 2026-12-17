@@ -115,6 +115,17 @@ internal static class SelfTest
         Check(Program.AugmentKeepAlive("ssh -o ServerAliveInterval=60 x") == "ssh -o ServerAliveInterval=60 x", "用户已设保活时不改动");
         Check(Program.AugmentKeepAlive("cmd.exe /c dir") == "cmd.exe /c dir", "非 ssh 命令原样返回");
 
+        Console.WriteLine("[8] otpauth URI 规范化构建（编辑框保存/链接回显用）");
+        var builtUri = OtpAuthUri.Build("CERN", "pezhao", "JBSWY3DPEHPK3PXP", 6, 30, "SHA1");
+        Check(builtUri.StartsWith("otpauth://totp/CERN%3Apezhao?secret=JBSWY3DPEHPK3PXP", StringComparison.Ordinal), "Build：label 正确转义、secret 规范化");
+        var rt = OtpAuthUri.Parse(builtUri);
+        Check(rt.Issuer == "CERN" && rt.Account == "pezhao" && rt.Secret == "JBSWY3DPEHPK3PXP" && rt.Digits == 6 && rt.Period == 30 && rt.Algorithm == "SHA1", "Build → Parse 往返字段一致");
+        var legacy = OtpAuthUri.Parse("otpauth://totp/CERN%3Apezhao?period=30&digits=6&algorithm=SHA1&secret=JBSWY3DPEHPK3PXP&issuer=CERN");
+        Check(legacy.Secret == "JBSWY3DPEHPK3PXP" && legacy.Issuer == "CERN" && legacy.Account == "pezhao", "旧顺序的 URI 解析不变");
+        Check(OtpAuthUri.Build("CERN", "pezhao", "", 6, 30, "SHA1") == "", "空密钥不拼链接");
+        var withSpace = OtpAuthUri.Parse(OtpAuthUri.Build("CERN", "pe zhao", "JBSWY3DPEHPK3PXP", 6, 30, "SHA1"));
+        Check(withSpace.Account == "pe zhao", "账号带空格也能往返");
+
         Console.WriteLine();
         if (failed == 0)
         {

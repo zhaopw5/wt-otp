@@ -285,6 +285,45 @@ internal sealed class MainForm : Form
 
         RefreshProfiles(result.Name);
         _statusMsg.Text = I18n.T("gui.saved", result.Name);
+        MaybeSyncSharedKey(current, result);
+    }
+
+    /// <summary>
+    /// 换了新密钥后，顺手问一下要不要把用同一套旧密钥的其它档案也改掉
+    /// （比如 cern 和 sysu01 共用同一套 CERN 种子：只改一个的话另一个登录还是会失败）。
+    /// 只同步密钥相关字段（Uri/Issuer/Account/Secret/Digits/Period/Algorithm），命令、密码、匹配词等保持不动。
+    /// </summary>
+    private void MaybeSyncSharedKey(Profile oldProfile, Profile newProfile)
+    {
+        if (string.Equals(oldProfile.Secret, newProfile.Secret, StringComparison.Ordinal)) return;
+        if (string.IsNullOrEmpty(oldProfile.Secret)) return;
+
+        var others = ProfileStore.LoadAll()
+            .Where(p => !string.Equals(p.Name, newProfile.Name, StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(p.Name, oldProfile.Name, StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(p.Secret, oldProfile.Secret, StringComparison.Ordinal))
+            .ToList();
+        if (others.Count == 0) return;
+
+        var names = string.Join(", ", others.Select(p => p.Name));
+        var ans = MessageBox.Show(this, I18n.T("gui.confirmSyncKey", names), I18n.T("gui.title"),
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (ans != DialogResult.Yes) return;
+
+        foreach (var p in others)
+        {
+            p.Uri = newProfile.Uri;
+            p.Issuer = newProfile.Issuer;
+            p.Account = newProfile.Account;
+            p.Secret = newProfile.Secret;
+            p.Digits = newProfile.Digits;
+            p.Period = newProfile.Period;
+            p.Algorithm = newProfile.Algorithm;
+            ProfileStore.Save(p);
+        }
+
+        RefreshProfiles(newProfile.Name);
+        _statusMsg.Text = I18n.T("gui.synced", names);
     }
 
     private void DeleteSelected()
