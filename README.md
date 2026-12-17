@@ -87,11 +87,17 @@ ShellExecute 路径（双击 exe、指向 exe 的快捷方式）上拦截弹窗�
 所以桌面 `wt-otp` 快捷方式**不直接指向 exe**，而是：
 
 ```
-wt-otp.lnk → powershell.exe（微软签名，不拦）→ 隐藏启动器 app\launch-gui.ps1
-           → UseShellExecute=false（CreateProcess）启动 wtop-gui.exe
+wt-otp.lnk → wscript.exe（微软自带，GUI 子系统、没有控制台窗口）→ 启动器 app\launch-gui.vbs
+           → WMI Win32_Process.Create（CreateProcess）启动 wtop-gui.exe
 ```
 
 CreateProcess 不经过 ShellExecute 的 SmartScreen 检查，所以双击快捷方式不会再弹窗。
+用 `wscript.exe` + VBS 而不是 `powershell.exe -WindowStyle Hidden`，是因为后者在启动前
+仍会**闪一下控制台窗口**（用户反馈的“桌面壁纸弹窗闪一下”就是这个）；wscript 没有控制台，
+双击到管理器出现之间不会再有任何窗口闪现。VBS 里**不能用 `WScript.Shell.Run` / `Exec`**
+（它们走 ShellExecute，会弹「打开文件 - 安全警告：无法验证发布者」），所以用 WMI 的
+`Win32_Process.Create`（CreateProcess 路径）；WMI 万一失败会退回 Shell.Run 并在
+`logs\launcher.log` 记 WARN。启动器每次运行都会往 `logs\launcher.log` 记一行。
 **请从桌面 `wt-otp` 快捷方式启动；直接双击 `app\wtop-gui.exe` 仍会弹 SmartScreen**（这是
 ShellExecute 路径，绕不开，除非买受信任的代码签名证书或关闭系统「检查应用和文件」）。
 
@@ -101,8 +107,9 @@ ShellExecute 路径，绕不开，除非买受信任的代码签名证书或关�
 管理员 PowerShell 等效做法：`Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' SmartScreenEnabled Off`）；
 该开关是系统级的，所有未签名/低信誉程序都不再弹这个蓝框，随时可在同一界面重新打开。
 
-`launch-gui.ps1` 由 `deploy.ps1` 自动生成，使用纯 ASCII（Windows PowerShell 5.1 对无 BOM 的
-UTF-8 中文注释会读坏）。
+`launch-gui.vbs`（桌面快捷方式实际用的启动器）和 `launch-gui.ps1`（旧的 PowerShell 启动器，
+保留给手动/排障用）都由 `deploy.ps1` 自动生成，使用纯 ASCII（VBScript / Windows PowerShell 5.1
+对无 BOM 的 UTF-8 中文注释会读坏）。
 
 ## 用法（命令行）
 
@@ -227,6 +234,7 @@ wt-otp\
 | `logs\wtop.log` | 每次 `wtop ssh/run` 连接 | 用了哪个档案/命令、是否自动重连、检测到密码/验证码提示并注入（含命中的提示词、密钥前 6 位）、子进程退出码；**填了验证码之后又出现 “2nd factor” 提示 → WARN 提示种子可能过期/验证码被拒** |
 | `logs\gui.log` | 管理器每次启动/编辑/保存/连接 | 打开编辑框时档案的密钥头、对话框结果、保存成功/失败（含异常堆栈）、删除、同步旧密钥、连接命令与 wt.exe 启动结果 |
 | `logs\host.log` | 浏览器插件宿主 | 隧道建立/失败/重启、节点选择、状态变化 |
+| `logs\launcher.log` | 每次双击桌面 `wt-otp` | 启动器是否成功拉起 `wtop-gui.exe`（找不到 exe / 启动失败会写 ERROR） |
 
 约定：
 

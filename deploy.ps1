@@ -56,13 +56,72 @@ $gui = Join-Path $Target 'wtop-gui.exe'
 
 # ---- 隐藏启动器 ----
 # 桌面快捷方式不直接指向 wtop-gui.exe：它是未签名的自编译 exe，ShellExecute（双击/快捷方式）
-# 会触发 SmartScreen「Windows 已保护你的电脑」。改成：快捷方式 -> powershell.exe（微软签名）
-# -> UseShellExecute=false 启动 GUI（CreateProcess），不经过 ShellExecute 的 SmartScreen 检查。
-$launcher = Join-Path $Target 'launch-gui.ps1'
+# 会触发 SmartScreen「Windows 已保护你的电脑」。
+# 启动器用 VBScript 经 wscript.exe 跑：wscript 是 GUI 子系统程序、没有控制台，所以双击时
+# 不会像 powershell -WindowStyle Hidden 那样先闪一下控制台窗口（用户看到的“壁纸弹窗闪一下”）。
+# VBScript 里用 WScript.Shell.Run 启动 wtop-gui.exe（走 CreateProcess 而非 ShellExecute，
+# 不经过 SmartScreen 检查），窗口样式 1 = 正常显示。
+$launcher = Join-Path $Target 'launch-gui.vbs'
 $launcherBody = @'
-# Hidden launcher used by the desktop shortcut.
-# Starts wtop-gui.exe with CreateProcess (UseShellExecute = false) so it does not
-# go through the shell's SmartScreen check for unsigned executables.
+' wt-otp launcher: starts wtop-gui.exe without any console window and without
+' the "Open File - Security Warning" dialog.
+' Run by the desktop shortcut via wscript.exe (GUI subsystem, no console flash).
+' wtop-gui.exe is created through WMI Win32_Process.Create (CreateProcess path),
+' so ShellExecute's SmartScreen / attachment warning is not involved.
+Option Explicit
+Dim fso, dir, exe, logDir
+Set fso = CreateObject("Scripting.FileSystemObject")
+dir = fso.GetParentFolderName(WScript.ScriptFullName)
+exe = dir & "\wtop-gui.exe"
+logDir = dir & "\data\logs"
+On Error Resume Next
+If Not fso.FolderExists(dir & "\data") Then fso.CreateFolder(dir & "\data")
+If Not fso.FolderExists(logDir) Then fso.CreateFolder(logDir)
+If Not fso.FileExists(exe) Then
+  Append "ERROR", "launcher: wtop-gui.exe not found: " & exe
+  WScript.Quit 1
+End If
+
+Dim svc, proc, pid, ret, e1, r1
+Set svc = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\cimv2")
+Set proc = svc.Get("Win32_Process")
+ret = proc.Create(exe, dir, Null, pid)
+e1 = Err.Number
+r1 = ret
+Err.Clear
+If e1 = 0 And r1 = 0 Then
+  Append "INFO ", "launcher: started wtop-gui.exe via Win32_Process.Create pid=" & pid
+  WScript.Quit 0
+End If
+
+' WMI failed -> fallback to Shell.Run (may show the security warning, but still starts).
+Dim sh
+Set sh = CreateObject("WScript.Shell")
+sh.CurrentDirectory = dir
+sh.Run """" & exe & """", 1, False
+If Err.Number <> 0 Then
+  Append "ERROR", "launcher: start failed; wmi ret=" & r1 & " err=" & e1 & "; shell.Run err=" & Err.Number & " " & Err.Description
+  WScript.Quit 2
+End If
+Append "WARN ", "launcher: started wtop-gui.exe via Shell.Run fallback (wmi ret=" & r1 & " err=" & e1 & ")"
+WScript.Quit 0
+
+Sub Append(level, msg)
+  On Error Resume Next
+  Dim f, ts
+  ts = Year(Now) & "-" & Right("0" & Month(Now), 2) & "-" & Right("0" & Day(Now), 2) & " " & Right("0" & Hour(Now), 2) & ":" & Right("0" & Minute(Now), 2) & ":" & Right("0" & Second(Now), 2)
+  Set f = fso.OpenTextFile(logDir & "\launcher.log", 8, True)
+  f.WriteLine ts & " [" & level & "] " & msg
+  f.Close
+End Sub
+'@
+Set-Content -Path $launcher -Value $launcherBody -Encoding ascii
+
+# 旧的 PowerShell 启动器（会闪控制台窗口）不再被快捷方式使用；保留一份给手动/排障用。
+$legacyLauncher = Join-Path $Target 'launch-gui.ps1'
+$legacyBody = @'
+# Legacy PowerShell launcher (kept for manual use). The desktop shortcut now uses
+# launch-gui.vbs via wscript.exe so no console window flashes.
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $dir) { $dir = Split-Path -Parent $PSCommandPath }
 $exe = Join-Path $dir 'wtop-gui.exe'
@@ -73,21 +132,22 @@ $psi.UseShellExecute = $false
 $psi.WorkingDirectory = $dir
 [System.Diagnostics.Process]::Start($psi) | Out-Null
 '@
-Set-Content -Path $launcher -Value $launcherBody -Encoding ascii
+Set-Content -Path $legacyLauncher -Value $legacyBody -Encoding ascii
 
 # ---- 桌面快捷方式：每次部署都刷新 ----
 $desktop = [Environment]::GetFolderPath('Desktop')
 $lnkLauncher = Join-Path $desktop 'wt-otp.lnk'
 $lnkFolder = Join-Path $desktop 'wt-otp 所在文件夹.lnk'
-$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
 try {
     $ws = New-Object -ComObject WScript.Shell
 
     $s1 = $ws.CreateShortcut($lnkLauncher)
-    $s1.TargetPath = $powershell
-    $s1.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcher`""
+    $s1.TargetPath = $wscript
+    $s1.Arguments = "`"$launcher`""
     $s1.WorkingDirectory = $Target
     $s1.IconLocation = "$gui,0"
+    $s1.WindowStyle = 1
     $s1.Description = 'wt-otp 管理器'
     $s1.Save()
 
