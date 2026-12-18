@@ -85,30 +85,51 @@ public static class ProfileStore
         var dir = Path.Combine(AppContext.BaseDirectory, "data");
         try
         {
-            // 只在“第一次启用 app\data”（目录还不存在）时从旧目录迁移一次。
-            // 不能写成“profiles 为空就迁移”：旧目录里是旧种子，一旦新档案丢失/被清空，
-            // 迁移会把旧种子复活（2026-12-17 踩过：selftest 在 dist 里跑时触发迁移，
-            // 把旧种子带进 dist\data，随后 deploy 的 Copy-Item 又覆盖了 app\data）。
-            if (!Directory.Exists(dir))
-            {
-                var newProfiles = Path.Combine(dir, "profiles");
-                var legacy = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "wt-otp",
-                    "profiles");
-                if (Directory.Exists(legacy))
-                {
-                    Directory.CreateDirectory(newProfiles);
-                    foreach (var f in Directory.EnumerateFiles(legacy, "*.bin"))
-                        File.Copy(f, Path.Combine(newProfiles, Path.GetFileName(f)), overwrite: true);
-                }
-            }
+            var legacy = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "wt-otp",
+                "profiles");
+            MigrateLegacyOnce(dir, legacy);
         }
         catch
         {
             // 迁移失败不影响：继续用新目录（空档案列表）。
         }
         return dir;
+    }
+
+    private const string MigrationMarkerName = ".migration-v1";
+
+    /// <summary>
+    /// 旧数据目录（%LOCALAPPDATA%\wt-otp）→ app\data 的一次性迁移。
+    /// 用独立标记文件 data\.migration-v1 判断“是否已经处理过”，而不是看 data 目录在不在 ——
+    /// 部署脚本 / 启动器会提前创建 data（logs、backups），按目录存在与否判断会跳过正常升级路径的迁移。
+    /// 只在「还没迁移过 && 新目录没有档案 && 旧目录有档案」时复制；处理完写标记，之后不再回头读旧目录
+    ///（防止旧种子复活）。返回是否真的复制了档案；复制中途抛异常时不写标记，下次还会重试。
+    /// </summary>
+    internal static bool MigrateLegacyOnce(string dir, string legacyProfilesDir)
+    {
+        Directory.CreateDirectory(dir);
+        var marker = Path.Combine(dir, MigrationMarkerName);
+        if (File.Exists(marker)) return false;
+
+        bool copied = false;
+        var newProfiles = Path.Combine(dir, "profiles");
+        bool hasNew = Directory.Exists(newProfiles) && Directory.EnumerateFiles(newProfiles, "*.bin").Any();
+        if (!hasNew && Directory.Exists(legacyProfilesDir))
+        {
+            var legacyFiles = Directory.EnumerateFiles(legacyProfilesDir, "*.bin").ToList();
+            if (legacyFiles.Count > 0)
+            {
+                Directory.CreateDirectory(newProfiles);
+                foreach (var f in legacyFiles)
+                    File.Copy(f, Path.Combine(newProfiles, Path.GetFileName(f)), overwrite: true);
+                copied = true;
+            }
+        }
+        try { File.WriteAllText(marker, "wtop data dir migration v1 handled at " + DateTime.Now.ToString("o") + Environment.NewLine); }
+        catch { /* 标记写不了不影响本次使用 */ }
+        return copied;
     }
 
     public static string ProfilesDir => Path.Combine(HomeDir, "profiles");
@@ -135,24 +156,40 @@ public static class ProfileStore
         var json = JsonSerializer.SerializeToUtf8Bytes(profile, JsonOptions);
         var sealedBytes = Dpapi.Protect(json);
         Array.Clear(json);
-
-        var target = PathFor(profile.Name);
-        var tmp = target + ".tmp";
         try
         {
-            File.WriteAllBytes(tmp, sealedBytes);
+            ReplaceFile(PathFor(profile.Name), sealedBytes);
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        finally
         {
-            // 实测某些环境下在 profiles 目录里“新建文件”会被拒
-            //（Access to the path '...\cern.bin.tmp' is denied），但直接覆盖已存在的档案文件可以。
-            // 退回为直接覆盖写；不是原子写入，但至少能保存成功（失败会继续抛出，由界面弹窗报错）。
-            File.WriteAllBytes(target, sealedBytes);
             Array.Clear(sealedBytes);
-            return;
         }
-        File.Move(tmp, target, overwrite: true);
-        Array.Clear(sealedBytes);
+    }
+
+    /// <summary>
+    /// 原子替换：写唯一临时文件（写完 flush 到盘）→ 改名覆盖目标。
+    /// 任何一步失败都保留原档案 —— 绝不“退回直接覆盖写目标文件”：磁盘满 / IO 故障时直接写会先把
+    /// 原文件截断，随后失败就把原来完好的档案弄丢了（审查 P1-4）。权限问题会原样抛出，由界面弹窗报错。
+    /// </summary>
+    internal static void ReplaceFile(string target, byte[] bytes)
+    {
+        var dir = Path.GetDirectoryName(target) ?? ".";
+        var tmp = Path.Combine(dir,
+            Path.GetFileName(target) + "." + Environment.ProcessId + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp");
+        try
+        {
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, target, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* 清理失败不掩盖原异常 */ }
+            throw;
+        }
     }
 
     public static Profile Load(string name)

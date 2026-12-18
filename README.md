@@ -55,9 +55,10 @@ MIT 许可）让本工具不依赖系统 `conhost.exe`。做法和 Windows Termi
   非要改宽请想清楚；
 - CERN 的 Computing Rules 对凭据存储有要求，把密码/种子放本机是否允许，请自己确认；
 - 密码不会写入调试日志（`WTOP_DEBUG_FILE` 里只有提示词与字节数）；
-- **防误注入**：密码每个会话只自动填一次（填错的话 ssh 重试时交还给你手动输）；验证码是登录最后一步，
-  注入后整个会话停止匹配。这样登录后 shell / MOTD 里出现 `password:`、`2FA` 之类普通文字，
-  也不会被当成提示把密码或验证码打进命令行。匹配词也刻意不收裸的 `2fa`、`two factor`。
+- **防误注入**：统一状态机判定（`LoginFlow`，见下面「自动登录的判定」一节）：一条提示只产生一种输入，
+  歧义提示什么都不填；一确认进入会话（`Last login` / shell 提示符）就关掉所有检测器，之后 shell / MOTD
+  里出现 `password:`、`2FA` 之类普通文字不会再触发注入；认证被拒（含“提示重复出现”）就停止自动填充且不自动重连。
+  匹配词也刻意不收裸的 `2fa`、`two factor`。
 
 ## 图形界面（推荐）
 
@@ -290,6 +291,32 @@ wtop --lang zh list      # 只影响本次调用
   会弹窗问要不要**一起更新**（只改 Uri/Issuer/Account/Secret/Digits/Period/Algorithm，命令/密码不动）。
 - 验证：`wtop code cern`，或管理器里「复制验证码」；换完记得 `wtop ssh cern` 试一次登录。
 
+## 自动登录的判定（LoginFlow 状态机）
+
+自动填密码 / 验证码的判定都收在一个可单测的状态机里（`src\LoginFlow.cs`）。规则：
+
+1. **一条提示只产生一种输入**：同一段输出同时命中「密码提示」和「验证码提示」→ 按歧义处理 ——
+   什么都不填、并停掉本场自动填充（例：`One-time password:` 同时含 `password:` 和 `one-time password`）。
+2. **区分「认证中」和「已进入会话」**：看到登录成功迹象 —— `Last login` / `Last failed login` 横幅，
+   或最后一行是 shell 提示符（以 `$` 结尾；`#` / `>` 需行里有 `@`）—— 立刻关掉所有检测器；之后
+   远端输出里再出现 `password:`、`verification code:` 之类（看文档、`cat` 脚本…）都不会再触发注入。
+   用 SSH 密钥直接登录（全程没有任何提示）也走这条：一见到横幅 / 提示符就关检测器；
+   凭据发出后 10 秒没被拒也没进会话 → 兜底当作已进入会话；一直没收到任何提示则 120 秒自动过期关掉检测器。
+3. **区分「发了凭据」和「登录成功」**：只有确认进入会话才记 `everHealthy`、才把重连退避清回 1 秒；
+   「刚发了密码 / 验证码」不算成功。
+4. **认证被拒就停**：看到 `Permission denied` / `Authentication failed` / `Login incorrect` /
+   `Too many authentication failures` / `Access denied` / `Invalid verification code` 等，或者
+   **同样的提示又出现一次**（CERN 密码错时只是把 `(pezhao@lxplus.cern.ch) Password:` 再打一遍；
+   验证码被拒时 `Your 2nd factor` 再出现）→ 记 `AuthRejected`：停止自动填充、**不再自动重连**
+   （不再反复重发同一套错误凭据，也不再把退避重置回 1 秒）。ssh 进程保持运行，你可以手动输入继续。
+5. 退出后要不要重连由 `DecideAfterExit()` 判定（纯函数）：认证被拒 → 退出；从没登录过且连提示都没见到
+   （多半节点连不上）且开了节点择优 → 换节点重试（≤3 次）；只有「确认进入过会话（本次或之前）」才按掉线重连；
+   `autoReconnect` 关 / 到达 `maxReconnect` / exit 0 → 退出。
+
+日志里对应：`child exited code=… sessionEntered=… authRejected=… passwordSent=… otpSent=… everHealthy=… stop=…`、
+`session entered (…) -> auto-fill disabled`、`auto-fill stopped: auth rejected: …`、
+`exit: authentication rejected (…) -> no auto-reconnect`。`wtop selftest` 的 [9]–[13] 覆盖这些失败场景。
+
 ## 防断连
 
 SSH 空闲连接容易被中间 NAT/防火墙悄悄清掉（CERN 的 lxplus 用户也常遇到），所以工具加了两层防护：
@@ -303,11 +330,13 @@ SSH 空闲连接容易被中间 NAT/防火墙悄悄清掉（CERN 的 lxplus 用�
    重连后密码/验证码照旧自动填，回到同一个会话。屏幕上会打一行
    `[wtop] 连接断开，N 秒后自动重连（第 N 次）；按 Ctrl+C 可取消。`
 
-   - 这一场连接**确实登录过**（填过密码或验证码）→ 算掉线，重连；
-   - 只要这个 wtop 会话**曾经登录成功过**（`everHealthy`），后续重连尝试即使因为网络还没恢复而
-     根本没走到输密码/验证码那一步（`authDone=False passwordInjected=False` 但退出码 255），
-     也会按 1→2→4→8→16→30 秒退避**继续重试**，直到网络恢复 —— 以前这种“重连了一次没连上”就直接退出了；
-   - 从没成功登录过的失败（密码输错 / 登录中途退出）不算掉线，不重连。
+   - 判定“掉线”只看**确认进入过会话**：`sessionEntered`（看到 `Last login` / shell 提示符 / 凭据后没被拒的兜底）
+     或之前某场已确认过（`everHealthy`）。只“填过密码 / 验证码”不算登录成功；
+   - 只要这个 wtop 会话**曾经登录成功过**（`everHealthy`），后续重连尝试即使因为网络还没恢复、
+     根本没走到输提示那一步（`sessionEntered=False authRejected=False` 但退出码 255），
+     也会按 1→2→4→8→16→30 秒退避**继续重试**，直到网络恢复；
+   - **认证被拒**（`authRejected=True`，含“提示重复出现”）→ 不重连：退出并提示「认证被拒绝…请检查密码或密钥」；
+   - 从没成功登录过的失败（密码错 / 登录中途退出 / 正常 exit / `autoReconnect` 关 / 到 `maxReconnect`）不算掉线，不重连。
    正常退出请用 `exit` / `Ctrl+D`；`~.` 主动断开 ssh（本机实测退出码 -1，不会触发重连）。
 
 3. **断线取证（写进 `logs\wtop.log`）**：
@@ -316,9 +345,10 @@ SSH 空闲连接容易被中间 NAT/防火墙悄悄清掉（CERN 的 lxplus 用�
      `Connection closed by UNKNOWN port 65535` 等），能看出是“被重置”还是“无响应超时”；
    - `probe at disconnect: lxplus.cern.ch:22=ok/fail/err www.baidu.com:80=…` —— 断线瞬间后台探一下
      CERN 与外网对照，区分「本机外网断了」还是「只有 CERN 不通」；
-   - `child exited … session=1m49s lastOutput=12s ago everHealthy=True` —— 这一场活了多久、
-     最后有输出是多久前（判断是不是空闲被掐）；
-   - `disconnected (code=255) authDone=… passwordInjected=… everHealthy=… -> reconnect #N in Xs (max=…)` / `exit: not reconnecting (…)`。
+   - `child exited … sessionEntered=… authRejected=… passwordSent=… otpSent=… session=1m49s lastOutput=12s ago everHealthy=True stop=…` ——
+     这一场活了多久、最后有输出是多久前（判断是不是空闲被掐）、自动填充走到了哪一步；
+   - `disconnected (code=255) sessionEntered=… authRejected=… everHealthy=… -> reconnect #N in Xs (max=…)` /
+     `exit: not reconnecting (…)` / `exit: authentication rejected (…) -> no auto-reconnect`。
 
 - 开关：编辑器里「高级（可选）」下的「断线自动重连」复选框（档案字段 `AutoReconnect`，默认开）；
   临时禁用可用环境变量 `WTOP_RECONNECT=0`；`WTOP_RECONNECT_MAX=N` 限制最多重连 N 次（测试用）。
@@ -366,12 +396,27 @@ profile=sysu01 attempt #2 starting node=137.138.154.90
 ## 已知限制
 
 - 只支持 `totp`，不支持 `hotp`；
-- 提示识别默认只认英文关键字（已内置 CERN 的 `Password:` 和 `Your 2nd factor`）；
-  其他提示语用 `--patterns`（验证码）/ `--password-patterns`（密码）覆盖；
+- 提示识别默认只认内置英文关键字（已内置 CERN 的 `Password:` 和 `Your 2nd factor`）；
+  其他提示语用 `--patterns`（验证码）/ `--password-patterns`（密码）覆盖 —— 按 UTF-8 字节匹配，中文提示词（如 `--patterns "验证码"`）也能用；
 - 鼠标事件不转发进子进程：`vim`、`htop` 之类全屏程序的**键盘**操作正常，但依赖鼠标的交互（鼠标滚动、
   鼠标选块）用不了，因为为了不让鼠标移动序列灌进输入流，代理会关掉控制台的鼠标输入；
 - `wtop run/ssh` 需要一个真实控制台（Windows Terminal、cmd、pwsh 窗口都行）。
   在 `wtop` 的 stdin 被重定向成管道的场景下，交互式输入转发不完整 —— 这不是设计用途；
 - 某些全屏 TUI 程序（`vim`、`htop`）若显示异常，直接用系统 ssh 即可，本工具不改变 ssh 本身的行为；
 - 排障：`WTOP_DEBUG_FILE=<文件>` 会把代理内部事件写进该文件。
+## 2026-12-18 审查修复（基于 main @ 04e69a9 的审查意见）
 
+审查指出的 4 项 P1 + 6 项 P2 已修，并补了失败场景自检（`wtop selftest` 55 → 117 项）：
+
+| 审查项 | 修复 |
+|---|---|
+| P1-1 同一提示同时触发密码 + 验证码 | 新 `LoginFlow`：两个检测器都喂同一段输出，同时命中 → 歧义 → 什么都不填并停掉本场自动填充（`One-time password:` 不再双填） |
+| P1-2 没有验证码提示时（如密钥登录）检测器不关，`password:` 文档诱发误填 | 确认进入会话（`Last login` / `Last failed login` / shell 提示符）→ 关掉所有检测器；凭据后 10s 没被拒 → 兜底当作进入会话；120s 没收到提示 → 自动过期关闭 |
+| P1-3 “填过凭据”当“登录成功”→ 错凭据被反复重发、退避被清零 | 新增 `sessionEntered` / `authRejected` / `passwordSent` / `otpSent`；`everHealthy` 只认 `sessionEntered`；认证被拒（含“提示重复出现”）→ 停止填充 + 不再自动重连（`DecideAfterExit`）；退避只在真登录成功后清零 |
+| P1-4 保存失败回退直接覆盖，可能把旧档案截断弄丢 | `ProfileStore.Save`：唯一临时文件 + flush + `File.Move(overwrite)` 原子替换；失败只删临时文件、保留原档案；删掉直接覆盖回退 |
+| P2-1 全局解析吃掉 `--` 后面的 `-l pezhao` | `StripGlobalOptions`：只处理 `--` 之前；`-l` 仅当第一个参数时才是语言开关；`--` 之后原样传递 |
+| P2-2 `BuildCommand` 硬删前 3 字符，`ssh.exe` 变 `.exe` | `Program.SplitSshCommand` 拆出可执行文件 token，`-F` 插在其后；`AugmentKeepAlive` 也认 `ssh.exe` |
+| P2-3 临时配置覆盖块把原文件开头的全局设置吞成只对该主机生效 | 覆盖块后补 `Host *` 再拼原文；自检用 `ssh -G -F` 对比修改前后：非 override 主机完全一致，override 主机除 `hostname` / `hostkeyalias` 外一致 |
+| P2-4 GUI 导入链接不拒 HOTP | `OtpAuthUri.IsTotp` 统一判定：GUI 粘贴时不填、保存时明确报错；CLI 同样 |
+| P2-5 迁移按“data 目录不存在”判断，被部署脚本/启动器预建目录跳过 | 改用独立标记 `data\.migration-v1`；没标记且新目录无档案且旧目录有档案就迁移；有标记后永不回读旧目录（防旧种子复活） |
+| P2-6 中文提示词被 ASCII 编码成 `???` | `PromptDetector` 改 UTF-8 字节匹配（`--patterns "验证码"` 可用；多字节跨块切断也能拼出） |

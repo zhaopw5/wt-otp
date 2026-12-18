@@ -209,12 +209,43 @@ internal sealed class NodePicker
         return chosen;
     }
 
-    /// <summary>把 -F "" 插到 ssh 后面（其余参数不动）。</summary>
-    public string BuildCommand(string baseCommand, Pick pick)
+    /// <summary>把 -F "&lt;临时配置&gt;" 插到 ssh 可执行文件后面（其余参数原样不动）。</summary>
+    public string BuildCommand(string baseCommand) => InsertConfigFlag(baseCommand, _configPath);
+
+    /// <summary>
+    /// 在 ssh / ssh.exe / "C:\...\ssh.exe" 后面插 -F "&lt;cfg&gt;"，其余参数一个字符都不改。
+    /// 不能像以前那样硬删前 3 个字符：`ssh.exe lxplus` 会被删成 `.exe lxplus`。
+    /// </summary>
+    internal static string InsertConfigFlag(string baseCommand, string configPath)
     {
+        if (Program.SplitSshCommand(baseCommand, out var exe, out var rest))
+            return $"{exe} -F \"{configPath}\" {rest}";
+
+        // 兜底（正常走不到：Create 只对 ssh/ssh.exe 命令生效）：按第一个空白拆，保留原可执行文件 token。
         var trimmed = baseCommand.TrimStart();
-        var rest = trimmed.Length > 3 ? trimmed[3..].TrimStart() : "";
-        return $"ssh -F \"{_configPath}\" {rest}";
+        int sp = trimmed.IndexOfAny(new[] { ' ', '\t' });
+        if (sp < 0) return $"{trimmed} -F \"{configPath}\"";
+        return $"{trimmed[..sp]} -F \"{configPath}\" {trimmed[(sp + 1)..].TrimStart()}";
+    }
+
+    /// <summary>
+    /// 拼临时 ssh 配置：覆盖块（Host/HostName/HostKeyAlias）+ 原 ~/.ssh/config 原文。
+    /// 覆盖块后面补一个 `Host *` 把作用域关掉 —— 否则原文件开头那些“全局设置”（不在任何 Host 块里）
+    /// 会被吞进我们的 Host 块，变成只对 override 主机生效。补上后它们恢复为对所有主机生效，
+    /// 与原配置的生效结果一致（用 ssh -G 对比验证，见 SelfTest）。
+    /// </summary>
+    internal static string BuildTempConfigText(string userConfigText, string overridePattern, string ip, string hostKeyAlias)
+    {
+        var sb = new StringBuilder();
+        sb.Append("# wtop node-pick override (auto-generated; do not edit)\n");
+        sb.Append("Host ").Append(overridePattern).Append('\n');
+        sb.Append("    HostName ").Append(ip).Append('\n');
+        sb.Append("    HostKeyAlias ").Append(hostKeyAlias).Append('\n');
+        sb.Append('\n');
+        sb.Append("Host *\n");
+        sb.Append(userConfigText);
+        if (!userConfigText.EndsWith('\n')) sb.Append('\n');
+        return sb.ToString();
     }
 
     private bool WriteConfig(string ip)
@@ -222,17 +253,9 @@ internal sealed class NodePicker
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
-            var sb = new StringBuilder();
-            sb.Append("# wtop node-pick override (auto-generated; do not edit)\n");
-            sb.Append("Host ").Append(OverridePattern).Append('\n');
-            sb.Append("    HostName ").Append(ip).Append('\n');
             // 换到 IP 之后 known_hosts 的查找键会变成 IP（没有条目 → 会弹 “Are you sure you want to continue connecting”）；
             // 用 HostKeyAlias 让主机键仍按原域名（lxplus.cern.ch）校验 —— 各 lxplus 节点共用同一主机键。
-            sb.Append("    HostKeyAlias ").Append(TargetHostName).Append('\n');
-            sb.Append('\n');
-            sb.Append(_userConfigText);
-            if (!_userConfigText.EndsWith('\n')) sb.Append('\n');
-            File.WriteAllText(_configPath, sb.ToString(), new UTF8Encoding(false));
+            File.WriteAllText(_configPath, BuildTempConfigText(_userConfigText, OverridePattern, ip, TargetHostName), new UTF8Encoding(false));
             return true;
         }
         catch (Exception ex)

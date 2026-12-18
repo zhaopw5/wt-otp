@@ -295,6 +295,12 @@ internal sealed class ProfileDialog : Form
         try
         {
             var u = OtpAuthUri.Parse(text);
+            if (!OtpAuthUri.IsTotp(u))
+            {
+                // 只支持 TOTP：HOTP 等链接不自动填充（保存时也会明确拒绝，不会把它重建成 TOTP 链接）。
+                Log.Warn("gui", $"unsupported otpauth type in link: {u.Type} (only totp supported)");
+                return;
+            }
             _effectiveSecret = u.Secret;
             _filling = true;
             try
@@ -381,7 +387,15 @@ internal sealed class ProfileDialog : Form
         var uriText = _txtUri.Text.Trim();
         if (uriText.Length > 0 && !Log.HasMask(uriText)) // 带 mask 的是我们自己的脱敏展示，不算用户输入
         {
-            try { _ = OtpAuthUri.Parse(uriText); }
+            try
+            {
+                var parsedUri = OtpAuthUri.Parse(uriText);
+                if (!OtpAuthUri.IsTotp(parsedUri))
+                {
+                    Warn(I18n.T("error.notTotp", parsedUri.Type));
+                    return;
+                }
+            }
             catch (Exception ex)
             {
                 Warn(I18n.T("gui.err.badUri", ex.Message));

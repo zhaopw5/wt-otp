@@ -18,6 +18,9 @@ public sealed class OtpAuthUri
     public int Period { get; init; } = Totp.DefaultPeriod;
     public long Counter { get; init; }
 
+    /// <summary>只支持 TOTP（HOTP 等其它类型：CLI 建档和 GUI 导入都拒绝，避免被悄悄重建成 TOTP 链接）。</summary>
+    public static bool IsTotp(OtpAuthUri u) => string.Equals(u.Type, "totp", StringComparison.OrdinalIgnoreCase);
+
     public static OtpAuthUri Parse(string uriText)
     {
         var text = uriText.Trim();

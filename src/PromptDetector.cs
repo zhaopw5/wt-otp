@@ -2,8 +2,9 @@ namespace Wtop;
 
 /// <summary>
 /// 在子进程的输出流里找「验证码提示」。
-/// 只做 ASCII 字节级的大小写不敏感子串匹配 —— 提示语都是英文，且不依赖解码，
-/// 避免 UTF-8 多字节被切断时误判。
+/// 做字节级的大小写不敏感子串匹配（只对 ASCII 字母做大小写折叠，其它字节原样比较）：
+/// pattern 按 UTF-8 编码，所以中文提示词（如 --patterns "验证码"）也能匹配；
+/// 不整体解码、不依赖字符边界，UTF-8 多字节跨块被切断也不会误判。
 /// </summary>
 public sealed class PromptDetector
 {
@@ -106,7 +107,7 @@ public sealed class PromptDetector
                 if ((now - _lastFireAt).TotalMilliseconds < CooldownMs) continue;
 
                 _lastFireAt = now;
-                LastMatchedPattern = System.Text.Encoding.ASCII.GetString(pattern);
+                LastMatchedPattern = System.Text.Encoding.UTF8.GetString(pattern);
                 return true;
             }
         }
@@ -126,7 +127,8 @@ public sealed class PromptDetector
 
     private static byte[] ToLowerBytes(string s)
     {
-        var bytes = System.Text.Encoding.ASCII.GetBytes(s);
+        // 用 UTF-8 编码（而不是 ASCII）：中文提示词才不会被转成 '?'，--patterns "验证码" 才能生效。
+        var bytes = System.Text.Encoding.UTF8.GetBytes(s);
         for (int i = 0; i < bytes.Length; i++) bytes[i] = ToLower(bytes[i]);
         return bytes;
     }
