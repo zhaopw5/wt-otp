@@ -142,9 +142,13 @@ internal static class SelfTest
         var withSpace = OtpAuthUri.Parse(OtpAuthUri.Build("CERN", "pe zhao", "JBSWY3DPEHPK3PXP", 6, 30, "SHA1"));
         Check(withSpace.Account == "pe zhao", "账号带空格也能往返");
 
-        Console.WriteLine("[9] 自动登录状态机 LoginFlow（审查 P1-1 / P1-2 / P1-3 回归）");
+        Console.WriteLine("[9] 自动登录状态机 LoginFlow v2（复审 P1-1 / P1-2 / P1-3 回归）");
         var flowProfile = new Profile { Name = "t", Secret = "JBSWY3DPEHPK3PXP", Password = "pw-test" };
         static byte[] B(string s) => Encoding.UTF8.GetBytes(s);
+
+        // 自检里的 flow 用同步模式（PromptSettleMs = 0：到冒号/问号就立即判定，不用定时器）；
+        // “提示后静默”的异步候选逻辑另有专门用例（PromptSettleMs = 150 + Tick）。
+        LoginFlow NewFlow(Profile prof, Func<DateTime>? now = null) => new LoginFlow(prof, now) { PromptSettleMs = 0 };
 
         // 临时目录：先试 %TEMP%；在某些沙箱里子进程写 %TEMP% 会被拒 → 退回 exe 同级目录。
         string MakeTempDir(string prefix)
@@ -164,7 +168,7 @@ internal static class SelfTest
 
         // P1-1：同一提示同时命中密码与验证码 → 歧义 → 什么都不填、停掉自动填充
         {
-            var f = new LoginFlow(flowProfile);
+            var f = NewFlow(flowProfile);
             var s1 = f.Feed(B("One-time password: "));
             Check(s1 == LoginFlow.Step.Stop && !f.PasswordSent && !f.OtpSent
                   && f.StopReason is not null && f.StopReason!.Contains("ambiguous"),
@@ -175,7 +179,7 @@ internal static class SelfTest
 
         // 正常流程：Password → 2nd factor → 进入会话
         {
-            var f = new LoginFlow(flowProfile);
+            var f = NewFlow(flowProfile);
             var a = f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
             bool pwdAfterA = f.PasswordSent, otpAfterA = f.OtpSent;
             var b = f.Feed(B("(pezhao@lxplus.cern.ch) Your 2nd factor (pezhao): "));
@@ -189,20 +193,20 @@ internal static class SelfTest
 
         // P1-2：SSH 密钥直接登录（没有任何提示）→ 见到 Last login / 提示符就关闭检测器
         {
-            var f = new LoginFlow(flowProfile);
+            var f = NewFlow(flowProfile);
             var a = f.Feed(B("Last login: Thu Dec 17 17:25:51 2026 from 1.2.3.4\r\n(pezhao@sysu01 ~)$ "));
             Check(a == LoginFlow.Step.Stop && f.SessionEntered && !f.PasswordSent && !f.OtpSent, "密钥登录（无提示）：Last login/提示符 → SessionEntered");
             Check(f.Feed(B("less README\r\npassword: something\r\n")) == LoginFlow.Step.None, "密钥登录进入会话后，password: 文档内容不再引发密码注入");
         }
         {
-            var f = new LoginFlow(flowProfile);
+            var f = NewFlow(flowProfile);
             var a = f.Feed(B("[pezhao@host ~]$ "));
             Check(a == LoginFlow.Step.Stop && f.SessionEntered, "无 Last login 时，shell 提示符（$ 结尾）也算进入会话");
         }
 
         // P1-3：密码错 → Permission denied → AuthRejected（不是“成功”）
         {
-            var f = new LoginFlow(flowProfile);
+            var f = NewFlow(flowProfile);
             var a = f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
             var b = f.Feed(B("Permission denied, please try again.\r\n(pezhao@lxplus.cern.ch) Password: "));
             Check(a == LoginFlow.Step.SendPassword, "错密码场景：先 SendPassword");
@@ -210,7 +214,7 @@ internal static class SelfTest
             Check(f.Feed(B("Password: ")) == LoginFlow.Step.None, "AuthRejected 后不再自动填充");
         }
         {
-            var f = new LoginFlow(flowProfile);
+            var f = NewFlow(flowProfile);
             f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
             var b = f.Feed(B("(pezhao@lxplus.cern.ch) Your 2nd factor (pezhao): "));
             var c = f.Feed(B("(pezhao@lxplus.cern.ch) Your 2nd factor (pezhao): "));
@@ -220,7 +224,7 @@ internal static class SelfTest
 
         // 重复提示本身（服务器不打印 Permission denied，只是再问一遍密码 / 再要一次验证码）→ 也算认证被拒
         {
-            var f = new LoginFlow(flowProfile);
+            var f = NewFlow(flowProfile);
             var a = f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
             var b = f.Feed(B("\r\n(pezhao@lxplus.cern.ch) Password: "));
             Check(a == LoginFlow.Step.SendPassword, "重复提示场景：先 SendPassword");
@@ -228,7 +232,7 @@ internal static class SelfTest
             Check(f.Feed(B("Password: ")) == LoginFlow.Step.None, "重复提示拒绝后不再自动填充");
         }
         {
-            var f = new LoginFlow(flowProfile);
+            var f = NewFlow(flowProfile);
             f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
             var b = f.Feed(B("(pezhao@lxplus.cern.ch) Your 2nd factor (pezhao): "));
             var c = f.Feed(B("(pezhao@lxplus.cern.ch) Your 2nd factor (pezhao): "));
@@ -236,7 +240,7 @@ internal static class SelfTest
         }
         // 密码-only 登录：Password → Last login（验证码检测器也一并关闭）
         {
-            var f = new LoginFlow(flowProfile);
+            var f = NewFlow(flowProfile);
             var a = f.Feed(B("user@host's password: "));
             var b = f.Feed(B("Last login: x\r\n[user@host ~]$ "));
             Check(a == LoginFlow.Step.SendPassword, "仅密码登录：SendPassword");
@@ -244,26 +248,219 @@ internal static class SelfTest
             Check(f.Feed(B("verification code: ")) == LoginFlow.Step.None, "仅密码登录进入会话后，验证码检测器也关闭（不误填）");
         }
 
-        // 凭据发出后 10s 没被拒/没进会话（不打印 Last login、提示符也认不出）→ 兜底当作进入会话
+        // P1-2（复审）：安静/超时 ≠ 登录成功。「发密码 → 11 秒后普通文本」不得 SessionEntered；
+        // 后续真正的验证码提示仍要响应；认证失败仍要判被拒。
         {
             var clock = new DateTime(2026, 12, 18, 10, 0, 0, DateTimeKind.Utc);
-            var f = new LoginFlow(flowProfile, () => clock);
-            var a = f.Feed(B("Password: "));
+            var f = NewFlow(flowProfile, () => clock);
+            var a = f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
             clock = clock.AddSeconds(11);
-            var b = f.Feed(B("\r\nWelcome to the machine\r\n"));
-            Check(a == LoginFlow.Step.SendPassword, "兜底场景：SendPassword");
-            Check(b == LoginFlow.Step.Stop && f.SessionEntered, "凭据发出后过 10s 没被拒 → 兜底视为进入会话（everHealthy 才能成立）");
+            var b = f.Feed(B("Welcome to the machine\r\n"));
+            Check(a == LoginFlow.Step.SendPassword, "P1-2 场景：先 SendPassword");
+            Check(b == LoginFlow.Step.None && !f.SessionEntered && !f.AuthRejected && f.CanAutoFill,
+                "P1-2：发密码 11 秒后收到普通文本 → 不算 SessionEntered（只是没消息，不是成功）", $"step={b} sess={f.SessionEntered} reason={f.StopReason}");
+            var c = f.Feed(B("(pezhao@lxplus.cern.ch) Your 2nd factor (pezhao): "));
+            Check(c == LoginFlow.Step.SendOtp, "P1-2：11 秒后的真正验证码提示仍会被识别（没被提前“成功”吞掉）", $"step={c}");
+            var d = f.Feed(B("Last login: x\r\n[pezhao@lxplus.cern.ch ~]$ "));
+            Check(d == LoginFlow.Step.Stop && f.SessionEntered, "P1-2：直到 Last login/提示符出现才 SessionEntered");
+        }
+        {
+            var clock = new DateTime(2026, 12, 18, 10, 0, 0, DateTimeKind.Utc);
+            var f = NewFlow(flowProfile, () => clock);
+            var a = f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
+            clock = clock.AddSeconds(11);
+            var b = f.Feed(B("Permission denied, please try again.\r\n"));
+            Check(a == LoginFlow.Step.SendPassword, "P1-2 失败场景：先 SendPassword");
+            Check(b == LoginFlow.Step.Stop && f.AuthRejected && !f.SessionEntered, "P1-2：11 秒后的认证失败信息仍被判为 AuthRejected（不会被“超时成功”吞掉）");
         }
 
-        // 一直没收到任何提示（提示词没配/改了）→ 120s 过期，关掉自动填充
+        // P1-3（复审）：自动填充硬窗口先于匹配检查；超时只停填充、不算成功；正文里的 password: 不触发。
         {
             var clock = new DateTime(2026, 12, 18, 10, 0, 0, DateTimeKind.Utc);
-            var f = new LoginFlow(flowProfile, () => clock);
-            clock = clock.AddSeconds(121);
-            var a = f.Feed(B("some output\r\n"));
-            Check(a == LoginFlow.Step.Stop && !f.SessionEntered && !f.AuthRejected
-                  && f.StopReason is not null && f.StopReason!.Contains("expired"),
-                "120s 内没收到提示 → 自动填充过期停止（不填任何东西）", $"step={a} reason={f.StopReason}");
+            var f = NewFlow(flowProfile, () => clock);
+            clock = clock.AddSeconds(61); // 默认 AutoFillWindowSeconds = 60
+            var a = f.Feed(B("password: hunter2\r\n"));
+            Check(a == LoginFlow.Step.Stop && !f.PasswordSent && f.StopReason is not null && f.StopReason!.Contains("expired"),
+                "P1-3：超过自动填充窗口（>60s）→ 先于匹配判定：Stop、不填（即使内容像提示）", $"step={a} pwd={f.PasswordSent} reason={f.StopReason}");
+            Check(!f.SessionEntered && !f.AuthRejected, "P1-3：窗口过期只是停止填充，不算登录成功");
+            var b = f.Feed(B("Password: "));
+            Check(b == LoginFlow.Step.None && !f.PasswordSent, "P1-3：过期后再像的提示也不再填");
+        }
+        {
+            // 生产模式（PromptSettleMs = 150 + Tick）：提示 = 冒号/问号结尾、命中关键词、**且后面静默**。
+            // 正文里 “password: hunter2” 后面紧跟文字（没有停顿）→ 候选被作废，不当作提示。
+            var clock = new DateTime(2026, 12, 18, 10, 0, 0, DateTimeKind.Utc);
+            var f = new LoginFlow(flowProfile, () => clock) { PromptSettleMs = 150 };
+            var a = f.Feed(B("See the config: password: hunter2\r\n"));
+            clock = clock.AddMilliseconds(500);
+            var b = f.Tick();
+            Check(a == LoginFlow.Step.None && b == LoginFlow.Step.None && !f.PasswordSent,
+                "P1-3：正文里的 password:（后面紧跟文字、没有停顿）不当作提示", $"a={a} b={b} pwd={f.PasswordSent}");
+            // 对照：真正的提示行（冒号结尾 + 后面静默）→ 静默够了 Tick 才确认
+            var c = f.Feed(B("Password: "));
+            var d0 = f.Tick(); // 刚收到输出，静默还没到 150ms → 不确认
+            clock = clock.AddMilliseconds(500);
+            var d = f.Tick();
+            Check(c == LoginFlow.Step.None && d0 == LoginFlow.Step.None && d == LoginFlow.Step.SendPassword && f.PasswordSent,
+                "P1-3 对照：冒号结尾 + 后面静默 ≥150ms → Tick 确认后 SendPassword", $"c={c} d0={d0} d={d}");
+        }
+        {
+            // 候选行后面又来非空白字符（文档正文）→ 候选作废；换行结束也不触发。
+            var clock = new DateTime(2026, 12, 18, 10, 0, 0, DateTimeKind.Utc);
+            var f = new LoginFlow(flowProfile, () => clock) { PromptSettleMs = 150 };
+            var a = f.Feed(B("Password: "));
+            var b = f.Feed(B("not-a-prompt\r\n")); // 紧接着跑来文字 → 之前那条只是普通文本
+            clock = clock.AddMilliseconds(500);
+            var c = f.Tick();
+            Check(a == LoginFlow.Step.None && b == LoginFlow.Step.None && c == LoginFlow.Step.None && !f.PasswordSent,
+                "P1-3：冒号后马上又来非空白文字 → 候选作废（不是“提示后静默”）");
+        }
+        {
+            // 认不出任何“登录成功”提示符（密钥登录 + 提示符风格不认识）→ 仍由硬窗口兜底（到点先于匹配停止）
+            var clock = new DateTime(2026, 12, 18, 10, 0, 0, DateTimeKind.Utc);
+            var g = NewFlow(flowProfile, () => clock);
+            var s1 = g.Feed(B("Welcome\r\n[my-host] "));
+            Check(s1 == LoginFlow.Step.None && !g.SessionEntered, "无法识别的提示符（] 结尾）→ 不判 SessionEntered（不假装成功）");
+            clock = clock.AddSeconds(61);
+            var s2 = g.Feed(B("See docs: password: hunter2\r\n"));
+            Check(s2 == LoginFlow.Step.Stop && !g.PasswordSent && g.StopReason is not null && g.StopReason!.Contains("expired"),
+                "P1-3：认不出提示符时，硬窗口到点仍停（先于匹配，不依赖横幅/提示符样式）");
+        }
+
+        // P1-1（复审）：按整行分类 —— 任意字节切分不得改变结果（尤其 "One-time password" + ":"）。
+        (string steps, bool pwd, bool otp, bool sess, bool rej, string? stop) RunChunks(Profile prof, params byte[][] chunks)
+        {
+            var ff = NewFlow(prof);
+            var all = new List<string>();
+            foreach (var ch in chunks)
+            {
+                var s = ff.Feed(ch);
+                while (s != LoginFlow.Step.None)
+                {
+                    all.Add(s.ToString());
+                    s = ff.HasPending ? ff.NextPending() : LoginFlow.Step.None;
+                }
+            }
+            return (string.Join(",", all), ff.PasswordSent, ff.OtpSent, ff.SessionEntered, ff.AuthRejected, ff.StopReason);
+        }
+        {
+            var bytes = B("One-time password: ");
+            var whole = RunChunks(flowProfile, bytes);
+            Check(whole.steps == "Stop" && !whole.pwd && !whole.otp, "P1-1：整段 One-time password: → 歧义 Stop、都不填", $"{whole.steps} pwd={whole.pwd} otp={whole.otp}");
+            var bad = new List<int>();
+            for (int i = 1; i < bytes.Length; i++)
+                if (!RunChunks(flowProfile, bytes[..i], bytes[i..]).Equals(whole)) bad.Add(i);
+            Check(bad.Count == 0, $"P1-1：One-time password: 在全部 {bytes.Length - 1} 个字节切分点结果一致（不会先发验证码再发密码）",
+                bad.Count > 0 ? "不一致切分点: " + string.Join(",", bad) : null);
+        }
+        {
+            // 复核者给的场景：第一块 "One-time password"、第二块 ":"（甚至逐字节）→ 仍必须只是歧义 Stop
+            var a = RunChunks(flowProfile, B("One-time password"), B(":"));
+            Check(a.steps == "Stop" && !a.pwd && !a.otp, "P1-1：'One-time password' + ':' 两块 → 仍歧义 Stop（不先发 OTP 再发密码）", $"{a.steps} pwd={a.pwd} otp={a.otp}");
+            var b = RunChunks(flowProfile, B("One-time pass"), B("word:"), B(" "));
+            Check(b.steps == "Stop" && !b.pwd && !b.otp, "P1-1：'One-time pass' + 'word:' + ' ' → 同样歧义 Stop");
+        }
+        {
+            // 其他提示/序列：所有切分点结果与整段一致
+            foreach (var text in new[] { "Password: ", "Your 2nd factor (pezhao): ", "Password: \nYour 2nd factor (pezhao): " })
+            {
+                var bytes = B(text);
+                var whole = RunChunks(flowProfile, bytes);
+                var bad = new List<int>();
+                for (int i = 1; i < bytes.Length; i++)
+                    if (!RunChunks(flowProfile, bytes[..i], bytes[i..]).Equals(whole)) bad.Add(i);
+                Check(bad.Count == 0, $"切分不变性：「{text.Replace("\n", "\\n")}」全部 {bytes.Length - 1} 个切分点结果一致（{whole.steps}）",
+                    bad.Count > 0 ? "不一致切分点: " + string.Join(",", bad) : null);
+            }
+        }
+        {
+            // 中文提示词 + 多字节被切断：整行分类要能拼出「验证码：」
+            var zhProfile = new Profile { Name = "z", Secret = "JBSWY3DPEHPK3PXP", Password = "pw", Patterns = new List<string> { "验证码" } };
+            var bytes = B("请输入验证码：");
+            var whole = RunChunks(zhProfile, bytes);
+            Check(whole.steps == "SendOtp", "中文提示词「验证码」（全角冒号结尾）→ SendOtp", whole.steps);
+            var bad = new List<int>();
+            for (int i = 1; i < bytes.Length; i++)
+                if (!RunChunks(zhProfile, bytes[..i], bytes[i..]).Equals(whole)) bad.Add(i);
+            Check(bad.Count == 0, $"中文提示词在所有 {bytes.Length - 1} 个字节切分点（含多字节中间）结果一致");
+        }
+
+        {
+            // 生产模式（PromptSettleMs = 150 + Tick）下切分也不变：同一条提示怎么切都得到同一结果。
+            (string steps, bool pwd, bool otp, string? reason) RunProd(byte[][] chunks)
+            {
+                var clock = new DateTime(2026, 12, 18, 10, 0, 0, DateTimeKind.Utc);
+                var ff = new LoginFlow(flowProfile, () => clock) { PromptSettleMs = 150 };
+                var all = new List<string>();
+                foreach (var ch in chunks)
+                {
+                    var s = ff.Feed(ch);
+                    while (s != LoginFlow.Step.None) { all.Add(s.ToString()); s = ff.HasPending ? ff.NextPending() : LoginFlow.Step.None; }
+                }
+                clock = clock.AddMilliseconds(500);
+                var t = ff.Tick();
+                while (t != LoginFlow.Step.None) { all.Add(t.ToString()); t = ff.HasPending ? ff.NextPending() : LoginFlow.Step.None; }
+                return (string.Join(",", all), ff.PasswordSent, ff.OtpSent, ff.StopReason);
+            }
+            var badProd = new List<string>();
+            foreach (var text in new[] { "Password: ", "One-time password: ", "Your 2nd factor (pezhao): " })
+            {
+                var bytes = B(text);
+                var whole = RunProd(new[] { bytes });
+                for (int i = 1; i < bytes.Length; i++)
+                    if (!RunProd(new[] { bytes[..i], bytes[i..] }).Equals(whole)) badProd.Add(text + "@" + i);
+            }
+            Check(badProd.Count == 0, "P1-1（生产模式 settle+Tick）：Password: / One-time password: / 2nd factor 任意切分结果一致",
+                badProd.Count > 0 ? string.Join("; ", badProd) : null);
+        }
+
+        Console.WriteLine("[9b] 注入闸门 InjectionGate（复审 P1-4：可取消 + 写前锁内复查）");
+        {
+            var gate = new InjectionGate();
+            var f = NewFlow(flowProfile);
+            var steps = gate.Feed(f, B("Password: "));
+            Check(steps.Contains(LoginFlow.Step.SendPassword), "闸门：Password: → SendPassword 动作");
+            bool wrote = false;
+            var ok = gate.TryWrite(f, () => wrote = true);
+            Check(ok && wrote, "闸门：状态还在认证中 → TryWrite 写入成功");
+        }
+        {
+            // 复核者场景：OTP 提示 → 任务在等下一个时间窗；期间用户手动输入验证码并成功（Last login 出现）→ 取消 → 不写
+            var gate = new InjectionGate();
+            var f = NewFlow(flowProfile);
+            var s1 = gate.Feed(f, B("(pezhao@lxplus.cern.ch) Your 2nd factor (pezhao): "));
+            Check(s1.Contains(LoginFlow.Step.SendOtp), "闸门：OTP 提示 → SendOtp（任务排队/等待时间窗中）");
+            var s2 = gate.Feed(f, B("Last login: x\r\n[pezhao@lxplus.cern.ch ~]$ "));
+            Check(s2.Contains(LoginFlow.Step.Stop) && f.SessionEntered, "闸门：用户已登录（Last login 出现）→ Stop");
+            gate.Cancel();
+            bool wrote = false;
+            var ok = gate.TryWrite(f, () => wrote = true);
+            Check(!ok && !wrote, "P1-4：等待中的 OTP 任务被取消后，TryWrite 锁内复查 → 不写（不会把验证码打进已登录终端）");
+        }
+        {
+            var gate = new InjectionGate();
+            var f = NewFlow(flowProfile);
+            gate.Feed(f, B("Password: "));
+            gate.Cancel(); // 连接结束
+            bool wrote = false;
+            Check(!gate.TryWrite(f, () => wrote = true) && !wrote, "P1-4：连接结束时 Cancel → 之后 TryWrite 不写");
+        }
+        {
+            var gate = new InjectionGate();
+            var f = NewFlow(flowProfile);
+            gate.Feed(f, B("Password: "));
+            bool wrote = false;
+            gate.Cancel();
+            // 取消后即使 flow 仍 CanAutoFill（连接结束时的典型情形）也不许写
+            Check(!gate.TryWrite(f, () => wrote = true) && !wrote, "P1-4：Cancel 后即使 flow 仍可填也不写（取消优先）");
+        }
+        {
+            var cts = new CancellationTokenSource();
+            cts.Cancel();
+            bool cancelled = false;
+            try { Totp.NowFresh(6, 30, "SHA1", flowProfile.Key, 4, cts.Token); }
+            catch (OperationCanceledException) { cancelled = true; }
+            Check(cancelled, "P1-4：Totp.NowFresh 接受 CancellationToken，已取消时立即抛出（等时间窗可被打断）");
         }
 
         Console.WriteLine("[10] 退出后的重连判定 DecideAfterExit");
@@ -441,6 +638,27 @@ internal static class SelfTest
                 var dataDir3 = Path.Combine(root, "data3");
                 var did4 = ProfileStore.MigrateLegacyOnce(dataDir3, Path.Combine(root, "no-such-legacy"));
                 Check(!did4 && File.Exists(Path.Combine(dataDir3, ".migration-v1")), "无旧数据时不复制、只写标记");
+
+                // 续传（复审：迁移中途失败恢复）：第 1 个复制成功、第 2 个失败 → 不写标记；下次只补缺的那个
+                var dataDir4 = Path.Combine(root, "data4");
+                var legacyDir4 = Path.Combine(root, "legacy4");
+                Directory.CreateDirectory(legacyDir4);
+                File.WriteAllBytes(Path.Combine(legacyDir4, "a.bin"), new byte[] { 1 });
+                File.WriteAllBytes(Path.Combine(legacyDir4, "b.bin"), new byte[] { 2 });
+                Directory.CreateDirectory(Path.Combine(dataDir4, "profiles", "b.bin")); // 同名目录挡住 → 复制 b 失败
+                bool threwOnPartial = false;
+                try { ProfileStore.MigrateLegacyOnce(dataDir4, legacyDir4); }
+                catch (IOException) { threwOnPartial = true; }
+                catch (UnauthorizedAccessException) { threwOnPartial = true; }
+                Check(threwOnPartial, "迁移中途失败（第 2 个档案复制失败）→ 抛异常");
+                Check(File.Exists(Path.Combine(dataDir4, "profiles", "a.bin")) && !File.Exists(Path.Combine(dataDir4, ".migration-v1")),
+                    "中途失败：已复制的第 1 个保留，但不写完成标记");
+                Directory.Delete(Path.Combine(dataDir4, "profiles", "b.bin")); // 障碍拿掉
+                var did5 = ProfileStore.MigrateLegacyOnce(dataDir4, legacyDir4);
+                Check(did5 && File.Exists(Path.Combine(dataDir4, "profiles", "b.bin")) && File.Exists(Path.Combine(dataDir4, ".migration-v1")),
+                    "下次启动续传：只补缺的第 2 个档案，成功后写标记");
+                var did6 = ProfileStore.MigrateLegacyOnce(dataDir4, legacyDir4);
+                Check(!did6, "续传完成后再调用不会重复复制");
             }
             finally { try { Directory.Delete(root, true); } catch { } }
         }

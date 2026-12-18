@@ -91,13 +91,21 @@ public static class Totp
     /// 等到一个「时间还够用」的窗口再算码，避免刚算出来就过期。
     /// 远端提示通常有 60 秒宽容期，所以最多等一个周期是安全的。
     /// </summary>
-    public static string NowFresh(int digits = DefaultDigits, int period = DefaultPeriod, string algorithm = DefaultAlgorithm, byte[]? key = null, int minRemainingSeconds = 4)
+    public static string NowFresh(int digits = DefaultDigits, int period = DefaultPeriod, string algorithm = DefaultAlgorithm, byte[]? key = null, int minRemainingSeconds = 4, CancellationToken ct = default)
     {
         if (key is null) throw new ArgumentNullException(nameof(key));
         if (SecondsRemaining(period) < minRemainingSeconds)
         {
-            Thread.Sleep((SecondsRemaining(period) + 1) * 1000);
+            // 等下一个时间窗；等待期间可被取消（自动填充已停止 / 连接结束 → 不能再把码写进终端）。
+            var until = DateTime.UtcNow.AddMilliseconds((SecondsRemaining(period) + 1) * 1000);
+            while (DateTime.UtcNow < until)
+            {
+                ct.ThrowIfCancellationRequested();
+                var step = (int)Math.Min(200, Math.Max(1, (until - DateTime.UtcNow).TotalMilliseconds));
+                Thread.Sleep(step);
+            }
         }
+        ct.ThrowIfCancellationRequested();
         return Now(key, digits, period, algorithm);
     }
 

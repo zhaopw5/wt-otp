@@ -104,8 +104,9 @@ public static class ProfileStore
     /// 旧数据目录（%LOCALAPPDATA%\wt-otp）→ app\data 的一次性迁移。
     /// 用独立标记文件 data\.migration-v1 判断“是否已经处理过”，而不是看 data 目录在不在 ——
     /// 部署脚本 / 启动器会提前创建 data（logs、backups），按目录存在与否判断会跳过正常升级路径的迁移。
-    /// 只在「还没迁移过 && 新目录没有档案 && 旧目录有档案」时复制；处理完写标记，之后不再回头读旧目录
-    ///（防止旧种子复活）。返回是否真的复制了档案；复制中途抛异常时不写标记，下次还会重试。
+    /// 还没标记时，把旧目录里**新目录还没有的** *.bin 逐个复制过来（已存在的跳过、不覆盖）；全部成功后写标记，
+    /// 之后不再回头读旧目录（防止旧种子复活）。中途失败会抛异常且**不写标记** → 下次启动按缺失项**续传**剩下的。
+    /// 返回是否真的复制了档案。
     /// </summary>
     internal static bool MigrateLegacyOnce(string dir, string legacyProfilesDir)
     {
@@ -113,23 +114,26 @@ public static class ProfileStore
         var marker = Path.Combine(dir, MigrationMarkerName);
         if (File.Exists(marker)) return false;
 
-        bool copied = false;
+        int copied = 0;
         var newProfiles = Path.Combine(dir, "profiles");
-        bool hasNew = Directory.Exists(newProfiles) && Directory.EnumerateFiles(newProfiles, "*.bin").Any();
-        if (!hasNew && Directory.Exists(legacyProfilesDir))
+        if (Directory.Exists(legacyProfilesDir))
         {
             var legacyFiles = Directory.EnumerateFiles(legacyProfilesDir, "*.bin").ToList();
-            if (legacyFiles.Count > 0)
+            foreach (var f in legacyFiles)
             {
+                var dst = Path.Combine(newProfiles, Path.GetFileName(f));
+                // 已存在就跳过（不覆盖已有档案）——这样“第一个复制成功、第二个失败”后下次启动会**续传剩下的**；
+                // 复制失败会抛异常 → 不写完成标记 → 下次启动继续重试（不会被“目录里已有档案”卡住）。
+                if (File.Exists(dst)) continue;
                 Directory.CreateDirectory(newProfiles);
-                foreach (var f in legacyFiles)
-                    File.Copy(f, Path.Combine(newProfiles, Path.GetFileName(f)), overwrite: true);
-                copied = true;
+                File.Copy(f, dst, overwrite: false);
+                copied++;
             }
         }
+        // 只有全部复制成功才会走到这里：写独立标记，之后不再回头读旧目录（防旧种子复活）。
         try { File.WriteAllText(marker, "wtop data dir migration v1 handled at " + DateTime.Now.ToString("o") + Environment.NewLine); }
         catch { /* 标记写不了不影响本次使用 */ }
-        return copied;
+        return copied > 0;
     }
 
     public static string ProfilesDir => Path.Combine(HomeDir, "profiles");

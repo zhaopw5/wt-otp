@@ -291,31 +291,47 @@ wtop --lang zh list      # 只影响本次调用
   会弹窗问要不要**一起更新**（只改 Uri/Issuer/Account/Secret/Digits/Period/Algorithm，命令/密码不动）。
 - 验证：`wtop code cern`，或管理器里「复制验证码」；换完记得 `wtop ssh cern` 试一次登录。
 
-## 自动登录的判定（LoginFlow 状态机）
+## 自动登录的判定（LoginFlow 状态机 v2）
 
-自动填密码 / 验证码的判定都收在一个可单测的状态机里（`src\LoginFlow.cs`）。规则：
+自动填密码 / 验证码的判定收在可单测的状态机里（`src\LoginFlow.cs`）；注入的“检查+写入”原子闸门在
+`InjectionGate`（同文件）。规则（经两轮审查修订）：
 
-1. **一条提示只产生一种输入**：同一段输出同时命中「密码提示」和「验证码提示」→ 按歧义处理 ——
-   什么都不填、并停掉本场自动填充（例：`One-time password:` 同时含 `password:` 和 `one-time password`）。
-2. **区分「认证中」和「已进入会话」**：看到登录成功迹象 —— `Last login` / `Last failed login` 横幅，
-   或最后一行是 shell 提示符（以 `$` 结尾；`#` / `>` 需行里有 `@`）—— 立刻关掉所有检测器；之后
-   远端输出里再出现 `password:`、`verification code:` 之类（看文档、`cat` 脚本…）都不会再触发注入。
-   用 SSH 密钥直接登录（全程没有任何提示）也走这条：一见到横幅 / 提示符就关检测器；
-   凭据发出后 10 秒没被拒也没进会话 → 兜底当作已进入会话；一直没收到任何提示则 120 秒自动过期关掉检测器。
-3. **区分「发了凭据」和「登录成功」**：只有确认进入会话才记 `everHealthy`、才把重连退避清回 1 秒；
-   「刚发了密码 / 验证码」不算成功。
-4. **认证被拒就停**：看到 `Permission denied` / `Authentication failed` / `Login incorrect` /
-   `Too many authentication failures` / `Access denied` / `Invalid verification code` 等，或者
-   **同样的提示又出现一次**（CERN 密码错时只是把 `(pezhao@lxplus.cern.ch) Password:` 再打一遍；
-   验证码被拒时 `Your 2nd factor` 再出现）→ 记 `AuthRejected`：停止自动填充、**不再自动重连**
-   （不再反复重发同一套错误凭据，也不再把退避重置回 1 秒）。ssh 进程保持运行，你可以手动输入继续。
-5. 退出后要不要重连由 `DecideAfterExit()` 判定（纯函数）：认证被拒 → 退出；从没登录过且连提示都没见到
-   （多半节点连不上）且开了节点择优 → 换节点重试（≤3 次）；只有「确认进入过会话（本次或之前）」才按掉线重连；
-   `autoReconnect` 关 / 到达 `maxReconnect` / exit 0 → 退出。
+1. **“提示”= 一整行**：输出按 UTF-8 增量解码、跨块拼行；一行只判定一次。同一行同时命中「密码提示」和
+   「验证码提示」→ 歧义 → 什么都不填、停掉本场自动填充（`One-time password:` 含 `password:` 和
+   `one-time password`）。因为按整行判定，**怎么切分输出块都不改变结果**（`wtop selftest` 对
+   `One-time password: ` / `Password: ` / `Your 2nd factor (pezhao): ` 在**每一个字节切分点**都做了对比）。
+2. **“像提示”还要“后面静默”**：行要（CleanLine 后）以 `:` / `：` / `?` / `？` 结尾、命中关键词，**并且**
+   后面约 150ms 没有更多输出（`PromptSettleMs`，由 50ms 定时器 `Tick()` 确认；ssh 在等你输入才会停）。
+   所以正文里的 `password: hunter2`（后面紧跟文字）不会当成提示；冒号后马上又来文字 → 候选作废。
+3. **「停止填充」与「已确认登录」分开**：
+   - `SessionEntered` 只在**正向证据**时置 true：`Last login` / `Last failed login` 横幅，或最后一行像
+     shell 提示符（以 `$ # > % ~ ❯ ➜ → » λ` 结尾）。只有它让调用方记 `everHealthy`、允许自动重连。
+   - **超时只停填充，绝不算登录成功**（没有“等 10 秒没被拒就当成功”这种兜底）；超时后若还有窗口内的
+     验证码提示 / 认证失败信息，仍会被正常识别。
+4. **硬窗口先于匹配**：`AutoFillWindowSeconds = 60`（从本次连接开始算）。`Feed()` / `Tick()` 一进来就先查
+   窗口 —— 过期 → 停填充（`auto-fill window expired`），不再看任何提示/横幅/提示符样式。
+   也就是说：即使完全认不出登录成功的提示符（密钥登录 + 奇怪风格的 prompt），到 60 秒也一定停。
+5. **认证被拒就停**：`Permission denied` / `Authentication failed` / `Login incorrect` /
+   `Too many authentication failures` / `Access denied` / `Invalid verification code` 等，或者**同种提示
+   又出现一次**（CERN 密码错时只是把 `Password:` 再打一遍；验证码被拒时 `Your 2nd factor` 再出现）→
+   `AuthRejected`：停填充 + 不再自动重连。ssh 进程保持运行，可手动输入继续。
+6. **注入任务可取消、写前复查**：密码/验证码的写入在后台任务里做（验证码可能要等下一个时间窗
+   `Totp.NowFresh(..., ct)`）；状态机一停（会话 / 被拒 / 过期 / 连接结束）→ `InjectionGate.Cancel()`：
+   等待中的任务被取消，真正 `WriteInput` 前在锁内复查 `flow.CanAutoFill` + 取消标志（`TryWrite`），
+   `Feed` 与写入共用同一把锁 → 不会把验证码写进已经登录的终端。
+7. 退出后要不要重连由 `DecideAfterExit()` 判定（纯函数）：认证被拒 → 退出；从没登录过且连提示都没见到
+   （多半节点连不上）且开了节点择优 → 换节点重试（≤3 次）；只有「确认进入过会话（本次或之前）」才按掉线
+   重连；`autoReconnect` 关 / 到达 `maxReconnect` / exit 0 → 退出。
+
+**已知残余风险**（纯文本旁路代理的固有局限）：在 60 秒窗口内，如果某主机登录成功后既没有 `Last login`、
+提示符样式也认不出，且恰好又出现一条**以冒号结尾且命中关键词**的整行文本（例如一行刚好是 `password:`）
+—— 仍可能被当成提示。要彻底消除需用 ssh 协议级信号（如 `-v -E` 的 `Authenticated to …`），本轮未做
+（ProxyJump 的跳板子进程不继承 `-E`，会把 debug 打到终端）。
 
 日志里对应：`child exited code=… sessionEntered=… authRejected=… passwordSent=… otpSent=… everHealthy=… stop=…`、
 `session entered (…) -> auto-fill disabled`、`auto-fill stopped: auth rejected: …`、
-`exit: authentication rejected (…) -> no auto-reconnect`。`wtop selftest` 的 [9]–[13] 覆盖这些失败场景。
+`auto-fill stopped: auto-fill window expired (60s)`、`otp inject cancelled / otp inject skipped: …`、
+`exit: authentication rejected (…) -> no auto-reconnect`。`wtop selftest` 的 [9]/[9b]/[10]–[13] 覆盖这些场景。
 
 ## 防断连
 
@@ -420,3 +436,13 @@ profile=sysu01 attempt #2 starting node=137.138.154.90
 | P2-4 GUI 导入链接不拒 HOTP | `OtpAuthUri.IsTotp` 统一判定：GUI 粘贴时不填、保存时明确报错；CLI 同样 |
 | P2-5 迁移按“data 目录不存在”判断，被部署脚本/启动器预建目录跳过 | 改用独立标记 `data\.migration-v1`；没标记且新目录无档案且旧目录有档案就迁移；有标记后永不回读旧目录（防旧种子复活） |
 | P2-6 中文提示词被 ASCII 编码成 `???` | `PromptDetector` 改 UTF-8 字节匹配（`--patterns "验证码"` 可用；多字节跨块切断也能拼出） |
+
+### 复审修复（ae4bc25 → 本次）
+
+| 复审项 | 修复 |
+|---|---|
+| P1-1 分块输出绕过双重匹配（`One-time password` + `:` 仍会先发 OTP 再发密码） | `LoginFlow` 改为**按整行统一分类**：跨块拼行、一行只判定一次；同一行同时命中 → 歧义 Stop。自检对提示串的**每一个字节切分点**做结果一致性对比（同步模式与 settle=150 + Tick 生产模式都测） |
+| P1-2 “10 秒没拒绝”当登录成功 | 删掉该兜底；`SessionEntered` 只由正向证据（Last login / shell 提示符）置位；超时只设 `StopReason`（停填充），不设 SessionEntered、不 everHealthy。测试：发密码 11 秒后普通文本 → 不算成功；后续 OTP 提示仍 `SendOtp`；后续 Permission denied 仍 `AuthRejected` |
+| P1-3 120 秒过期检查在匹配之后；依赖横幅/提示符样式 | `AutoFillWindowSeconds=60` 的检查放到 `Feed()`/`Tick()` **最前面**（先于一切匹配）；另加“提示 = 冒号/问号结尾 + 命中关键词 + 后面静默 ≥150ms（`PromptSettleMs` + 定时器 `Tick`）”的判定，正文里的 `password: hunter2` 不触发；到窗口无条件停（不依赖横幅/提示符样式） |
+| P1-4 已停止自动填充，后台 OTP 任务仍会写 | 新增 `InjectionGate`：状态机停 / 连接结束 → `Cancel()`；`Totp.NowFresh` 接受 `CancellationToken`（等时间窗可打断）；真正写入前在锁内 `TryWrite` 复查 `CanAutoFill` + 取消标志；`Feed` 与写入同锁 |
+| 迁移中途失败（第一个成功、第二个失败）不续传 | `MigrateLegacyOnce`：逐文件复制、已存在跳过（不覆盖）；**全部成功才写标记**；中途失败抛异常且不写标记 → 下次只补缺的（自检：失败→未写标记→拿掉障碍→续传→写标记→不再重复） |
