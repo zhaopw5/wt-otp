@@ -183,6 +183,12 @@ dotnet run --project .\wtop.csproj -- selftest
 部署目录只当产物：改代码一律回到本目录，再重新 `deploy.ps1`。
 图形界面是独立项目 `gui\wtop-gui.csproj`，单独编译用 `dotnet build .\gui\wtop-gui.csproj`。
 
+**改完就 deploy**：用户平时直接双击桌面 `wt-otp`（→ `app\wtop-gui.exe` → `app\wtop.exe`），不跑脚本，
+所以每次改完代码都要立刻 `.\deploy.ps1`，否则双击到的还是旧版。`deploy.ps1` 支持**热部署**：如果用户
+此刻还开着 wtop 会话/管理器（exe/dll 被占用），它会把被占用的旧文件改名成 `*.old-<时间戳>` 再放新文件
+（Windows 允许重命名正在使用的 exe/dll）——正在跑的旧进程继续用旧文件不受影响，**新开的窗口/连接立刻是新版**；
+旧的 `.old-*` 会在下次部署时自动清理。部署完可看 `logs\deploy.log` 的 `deploy ok … untouched=True`。
+
 ## 目录约定
 
 ```

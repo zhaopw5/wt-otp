@@ -77,8 +77,50 @@ if (Test-Path $profilesDir) {
 
 Write-Host "==> 复制到 $Target" -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
+
+# 用户平时直接双击桌面快捷方式启动 app\ 里的程序 —— 所以每次改完都必须部署到这里（只留 bin\ 的构建产物 = 用户双击到旧版）。
+# 如果用户此刻正开着 wtop 会话 / 管理器：exe/dll 被占用，Copy-Item 覆盖会失败。
+# Windows 允许重命名正在使用的 exe/dll → 把被占用的旧文件改名成 *.old-<时间戳>，再放新文件；
+# 正在跑的旧进程继续用改名后的旧文件（不受影响），新开的进程立刻用新版（热部署）。
+$hotRenamed = @()
+function Copy-DeployFile([string]$Src, [string]$Dst) {
+    try {
+        Copy-Item -Path $Src -Destination $Dst -Force -ErrorAction Stop
+        return
+    } catch {
+        # 多半是被占用（being used by another process）→ 改成“先改名旧文件、再复制新文件”
+    }
+    if (Test-Path $Dst) {
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+        $old = $Dst + '.old-' + $stamp
+        Move-Item -Path $Dst -Destination $old -Force
+        $script:hotRenamed += (Split-Path $Dst -Leaf)
+    }
+    Copy-Item -Path $Src -Destination $Dst -Force -ErrorAction Stop
+}
+
+# 清掉上一次热部署遗留的 .old-*（现在没被占用能删就删；删不掉的忽略）
+Get-ChildItem $Target -Recurse -Force -Filter '*.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
+    try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch { }
+}
+
 Get-ChildItem $distDir -Force | Where-Object { $_.Name -ne 'data' } | ForEach-Object {
-    Copy-Item -Path $_.FullName -Destination $Target -Recurse -Force
+    $item = $_
+    $dst = Join-Path $Target $item.Name
+    if ($item.PSIsContainer) {
+        foreach ($sf in (Get-ChildItem $item.FullName -Recurse -Force -File)) {
+            $rel = $sf.FullName.Substring($item.FullName.Length).TrimStart('\')
+            $df = Join-Path $dst $rel
+            $dd = Split-Path $df -Parent
+            if (-not (Test-Path $dd)) { New-Item -ItemType Directory -Path $dd -Force | Out-Null }
+            Copy-DeployFile $sf.FullName $df
+        }
+    } else {
+        Copy-DeployFile $item.FullName $dst
+    }
+}
+if ($hotRenamed.Count -gt 0) {
+    Write-Host ("==> 热部署：以下被占用的文件已改名 *.old-* 再放入新版（正在跑的旧进程不受影响；新开的进程用新版）: " + ($hotRenamed -join ', ')) -ForegroundColor Yellow
 }
 
 # dist 只是发布中转站，复制完就清掉，避免误双击到过期/中转的 exe
