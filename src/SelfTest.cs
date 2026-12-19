@@ -1147,6 +1147,66 @@ internal static class SelfTest
             }
         }
 
+
+        Console.WriteLine("[20] 复审（48adf3c）：无 Last login 横幅时，shell 提示符与权限错误按事件顺序（整段/切分/逐字节一致）");
+        {
+            (bool sess, bool rej) SplitRun(string text, int[] cuts)
+            {
+                var f = NewFlow(flowProfile);
+                var bytes = B(text);
+                int prev = 0;
+                foreach (var c in cuts) { f.Feed(bytes[prev..c]); prev = c; }
+                f.Feed(bytes[prev..]);
+                return (f.SessionEntered, f.AuthRejected);
+            }
+            string out1 = "[user@host ~]$ \r\ncat: /some/file: Permission denied\r\n[user@host ~]$ ";
+            var whole1 = SplitRun(out1, Array.Empty<int>());
+            Check(whole1.sess && !whole1.rej, "⑳ 整段：提示符→Permission denied→提示符（无 Last login）→ 进入会话、不判拒绝", $"sess={whole1.sess} rej={whole1.rej}");
+            var firstLineCut = B("[user@host ~]$ \r\n").Length;
+            var atLine1 = SplitRun(out1, new[] { firstLineCut });
+            Check(atLine1.sess && !atLine1.rej, "⑳ 第一行之后切分 → 同一结果（进入会话）", $"sess={atLine1.sess} rej={atLine1.rej}");
+            var bad1 = new List<int>();
+            for (int i = 1; i < B(out1).Length; i++) { var r = SplitRun(out1, new[] { i }); if (r.sess != whole1.sess || r.rej != whole1.rej) bad1.Add(i); }
+            Check(bad1.Count == 0, "⑳ 全部两段切分与整段结果一致", "不同切分点: " + string.Join(",", bad1));
+            var byte1 = SplitRun(out1, Enumerable.Range(1, B(out1).Length - 1).ToArray());
+            Check(byte1.sess == whole1.sess && byte1.rej == whole1.rej, "⑳ 逐字节输入（每字节一次 Feed）与整段一致", $"sess={byte1.sess} rej={byte1.rej}");
+
+            string out2 = "Permission denied, please try again.\r\n[user@host ~]$ ";
+            var whole2 = SplitRun(out2, Array.Empty<int>());
+            Check(!whole2.sess && whole2.rej, "⑳ 反向整段：Permission denied 在前、提示符在后 → 未进入会话、判认证拒绝", $"sess={whole2.sess} rej={whole2.rej}");
+            var bad2 = new List<int>();
+            for (int i = 1; i < B(out2).Length; i++) { var r = SplitRun(out2, new[] { i }); if (r.sess != whole2.sess || r.rej != whole2.rej) bad2.Add(i); }
+            Check(bad2.Count == 0, "⑳ 反向全部两段切分一致", "不同切分点: " + string.Join(",", bad2));
+            var byte2 = SplitRun(out2, Enumerable.Range(1, B(out2).Length - 1).ToArray());
+            Check(byte2.sess == whole2.sess && byte2.rej == whole2.rej, "⑳ 反向逐字节一致", $"sess={byte2.sess} rej={byte2.rej}");
+        }
+        {
+            // 生产默认等待时间（PromptSettleMs=150）+ 可控时钟（FlowRig）：整段 / 第一行后切分 / 逐字节 → 最终状态一致
+            (bool sess, bool rej, int writes) RigRun(string text, int[] cuts)
+            {
+                var rig = new FlowRig(flowProfile);
+                int prev = 0;
+                foreach (var c in cuts) { rig.Feed(text[prev..c]); prev = c; }
+                rig.Feed(text[prev..]);
+                rig.AdvanceTick(500);
+                rig.Finish();
+                return (rig.Flow.SessionEntered, rig.Flow.AuthRejected, rig.WritesRaw.Count);
+            }
+            string o1 = "[user@host ~]$ \r\ncat: /some/file: Permission denied\r\n[user@host ~]$ ";
+            var w1 = RigRun(o1, Array.Empty<int>());
+            Check(w1.sess && !w1.rej, "⑳ 生产路径（settle=150+可控时钟）整段：SessionEntered=true AuthRejected=false", $"sess={w1.sess} rej={w1.rej}");
+            var s1 = RigRun(o1, new[] { "[user@host ~]$ \r\n".Length });
+            Check(s1.sess == w1.sess && s1.rej == w1.rej, "⑳ 生产路径 第一行后切分 → 与整段同结果", $"sess={s1.sess} rej={s1.rej}");
+            var b1 = RigRun(o1, Enumerable.Range(1, o1.Length - 1).ToArray());
+            Check(b1.sess == w1.sess && b1.rej == w1.rej, "⑳ 生产路径 逐字节 → 与整段同结果", $"sess={b1.sess} rej={b1.rej}");
+            Check(w1.writes == 0 && s1.writes == 0 && b1.writes == 0, "⑳ 这些文本没有凭据提示 → 三种输入都没有任何凭据写入", $"w={w1.writes}/{s1.writes}/{b1.writes}");
+            string o2 = "Permission denied, please try again.\r\n[user@host ~]$ ";
+            var w2 = RigRun(o2, Array.Empty<int>());
+            Check(!w2.sess && w2.rej, "⑳ 生产路径 反向整段：AuthRejected=true", $"sess={w2.sess} rej={w2.rej}");
+            var b2 = RigRun(o2, Enumerable.Range(1, o2.Length - 1).ToArray());
+            Check(b2.sess == w2.sess && b2.rej == w2.rej, "⑳ 生产路径 反向逐字节 → 同结果", $"sess={b2.sess} rej={b2.rej}");
+        }
+
         Console.WriteLine();
         if (failed == 0)
         {

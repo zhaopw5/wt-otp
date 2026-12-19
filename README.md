@@ -189,19 +189,35 @@ dotnet run --project .\wtop.csproj -- selftest
 （Windows 允许重命名正在使用的 exe/dll）——正在跑的旧进程继续用旧文件不受影响，**新开的窗口/连接立刻是新版**；
 旧的 `.old-*` 会在下次部署时自动清理。部署完可看 `logs\deploy.log` 的 `deploy ok … untouched=True`。
 
-**热部署的原子性 / 数据安全（第四轮复审）**：逐文件替换前先把旧文件备份到 `app\.deploy-prev-<stamp>\`；
-**只有“被占用/共享冲突”**（ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION）才走“改名旧文件 → 放新文件”，
-磁盘满/权限/源文件读不到等其它错误立刻失败；任何一步失败 → **逆序整批回滚**（新文件删掉 / 旧文件改名回来 /
-备份拷回）→ 原版本仍可启动；成功后删备份。**部署只动程序文件，绝不再自动回滚档案**：热部署期间用户在管理器里
-保存/新增的档案会被保留，部署结尾只报告 `部署期间档案有变化（已保留新内容，未回滚）` 且 `deploy.log` 记
-`untouched=False`（快照只是留作人工备查）。回归：`tests\deploy-regression.ps1`（临时 Target、`-NoShortcut`、
-测试钩子 `-AfterSnapshotHook` / `-TestFailAfterRename` / `-TestFailRollback`，全程假档案内容，不碰真实 `app\data`/桌面快捷方式）。
+**热部署的原子性 / 数据安全**：逐文件替换前先把旧文件备份进恢复目录 `app\.deploy-recovery-<stamp>\files\`，
+并在同目录写持久化恢复清单 `manifest.json`（逐文件：`rel` 相对路径 / `existed` 部署前是否存在 / `backup` 备份位置 /
+`oldPath` 热替换改名的 `*.old-*` 位置 / `action=restore|delete` / `state=pending|applied|restored|failed` /
+`lastError` 最近失败原因）。清单是「先写 `manifest.json.tmp` 再改名」，不会留下半写入的清单；**改动第一个目标文件之前**
+就创建恢复记录，哪怕本次全是新增文件（首次安装）也有记录。**只有“被占用/共享冲突”**
+（ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION）才走“改名旧文件 → 放新文件”，磁盘满/权限/源文件读不到等其它错误
+立刻失败；任何一步失败 → 按清单**逆序回滚**：`restore` 项优先把 `.old` 改回，否则备份拷回；`delete` 项删掉本次新增文件
+（**删除失败必须被捕获并记入失败清单** —— 不再 `SilentlyContinue` 假装成功；删完还会再确认文件确实不存在；
+本来就不存在 = 已撤销完成。备份和旧路径都不可用的 `restore` 项也记为失败，不跳过）。
+**部署只动程序文件，绝不再自动回滚档案**：热部署期间用户在管理器里保存/新增的档案会被保留，部署结尾只报告
+`部署期间档案有变化（已保留新内容，未回滚）` 且 `deploy.log` 记 `untouched=False`（快照只是留作人工备查）。
 
-**回滚失败时（第五轮复审 P1）**：`Restore-PreviousVersion` 会把没恢复成功的文件列出来 → 只要有一个失败：
-**不删 `.deploy-prev-*` 恢复备份**、**不写 “rolled back”**；`deploy.log` 记 `deploy FAILED (rollback INCOMPLETE; backup kept at …; failed=[…])`，
-屏幕上明确说「回滚不完整 / 恢复备份已保留」并给出备份路径（`*.old-*` 是改名前的旧文件；`.deploy-prev-*` 是替换前的旧文件副本）。
-下次部署若发现残留 `.deploy-prev-*`（上次回滚不完整）→ **拒绝开始**并提示先人工恢复/清理（避免把恢复现场清掉）。
-只有回滚完整成功（或部署成功）才删除 `.deploy-prev-*`。回归 `T4`/`T4b`（共 30 项）。
+**回滚结果可核实 / 可继续恢复**：
+· 全部项都 `restored` → `deploy.log` 写 `deploy FAILED (rolled back)`，删除恢复目录（材料不再需要）。
+· 只要有一项没完成 → 整体「回滚不完整」：**不删恢复记录与材料**，`deploy.log` 写
+  `deploy FAILED (rollback INCOMPLETE; recovery record kept at <恢复目录>; failed=[…])`，屏幕列出失败项；
+  清单里失败项保持 `state=failed` + `lastError`，已完成项 `restored`。
+· **恢复入口：`.\deploy.ps1 -Recover`**（默认 Target=`app`；非默认目标加 `-Target <目录>`；多个恢复目录用
+  `-RecoveryDir <目录>` 指定）。它**只重试恢复**：不编译、不复制、不刷新快捷方式；幂等可重复执行；
+  完整恢复后打印「恢复完成」并清理恢复目录，`deploy.log` 记 `deploy recovery ok`；仍不完整则退出码 1、记录保留。
+  没有可恢复记录时直接打印「没有需要恢复的记录」并 exit 0。清单损坏/无效（坏 JSON、缺字段、路径越界）→
+  保留现场、明确报错、exit 2，不会动任何文件。
+· 若存在未清理的恢复记录，**部署会拒绝开始**（提示先 `-Recover`），不会清掉恢复现场。
+· 恢复记录里的路径被限制在 `Target` 与恢复目录内（不接受绝对路径、盘符、`..` 越界）。
+· 回归：`tests\deploy-regression.ps1`（临时 Target、`-NoShortcut`、假档案内容 OLD-PROFILE-CONTENT/NEW-USER-SAVE；
+  不碰真实 `app\data`/桌面快捷方式、不启动 GUI、不部署真实安装目录）。测试钩子：`-AfterSnapshotHook` /
+  `-TestFailAfterRename` / `-TestFailOnFile` / `-TestFailRollback` / `-AfterFileHook`（只在测试传参时生效）。
+  其中 **T5/T6 是真实文件操作失败**：用句柄（Read+Write、不共享 Delete）锁住本次新增的文件，回滚删除时由
+  Windows 真的拒绝删除 —— 不是模拟异常；`-TestFailRollback` 只用于验证外层失败处理（T4），不等同真实失败测试。
 
 ## 目录约定
 
@@ -368,10 +384,22 @@ wtop --lang zh list      # 只影响本次调用
     现在先整段累积 → 立刻做事件判定 → 本轮没判出事件才 `TrimTextTailForScan()` 裁到
     `max(最长短语-1, 4096)` 字符（裁掉的是已确认不含可判定事件的旧前缀，保留跨块拼短语的尾巴 + 最后一行）。
     自检 `[19]`：2500/3000 字符填充的 6 种组合，整段与 chunk=1/7/100/1000/2048/2049 结果全部一致。
+13. **shell 提示符证据按行、按事件顺序**（第六轮复审 P2）：`SessionEvidenceIndex` 不再只看“最后一个非空行”，
+    而是**逐行**看：每个**完整行**（以 `\n` 结束）trim 后若以提示符字符结尾（`$ # > % ~ ❯ ➜ → » λ`）→
+    证据落在该行起点；**尚未结束的末行**同样规则（真实 shell 提示符后面没有换行）。位置仍与拒绝短语的
+    最早位置比先后（谁在前谁生效）。判定要求“整行以提示符字符结尾”，不是行内任意位置出现 `$/#/>` 就算。
+    于是没有 `Last login` 横幅时：`[user@host ~]$ \r\ncat: /some/file: Permission denied\r\n[user@host ~]$ `
+    整段 / 第一行后切分 / 任意字节切分 / 逐字节 → 都是 `SessionEntered=true, AuthRejected=false`；
+    反向 `Permission denied, please try again.\r\n[user@host ~]$ ` → 所有切分都是 `AuthRejected=true`。
+    自检 `[20]` 覆盖：同步路径（整段/全部 2 段切分/逐字节）+ 生产路径（`PromptSettleMs=150` + FlowRig 可控时钟，
+    整段/第一行后切分/逐字节）+ 无凭据写入；`[19]` 长输出、`[18]` 超时观察等回归继续通过。
 
 **已知残余风险**（纯文本旁路代理的固有局限）：
 - 在 60 秒窗口内，如果某主机登录成功后既没有 `Last login`、提示符样式也认不出，且恰好又出现一条
   **以冒号结尾且命中关键词、后面还静默了 ≥150ms** 的整行文本 → 仍可能被当成提示；
+- 提示符是行级文本启发式：一行普通输出若恰好以 `$ # > % ~` 等字符结尾，可能被当作提示符（“已进入会话”）；
+  末行还在接收时，短暂出现“以提示符字符结尾”的中间状态也可能触发（与输入到达的时序有关）——
+  没有宣称“任意文本、任意分块绝对一致”；
 - “认证成功/失败”的判断依据仍是终端输出文本（横幅/提示符/拒绝语）+ 时间窗口，不是 ssh 协议层信号；
   要彻底消除需 `ssh -v -E` 的 `Authenticated to …`（本轮未做：ProxyJump 的跳板子进程不继承 `-E`，
   debug 会漏到终端）；
@@ -522,3 +550,14 @@ profile=sysu01 attempt #2 starting node=137.138.154.90
 |---|---|
 | P1 部署回滚失败后仍删恢复备份、并误记“已回滚” | `Restore-PreviousVersion` 返回未恢复文件列表（`$TestFailRollback` 可模拟恢复失败）；有失败时：**不删 `.deploy-prev-*`**（`$keepBackup=$true` → finally 不清理）、**不写 `rolled back`**，`deploy.log` 记 `deploy FAILED (rollback INCOMPLETE; backup kept at …; failed=[…])`，屏幕提示「回滚不完整 / 恢复备份已保留」+ 备份路径；`*.old-*` 旧文件也保留。新增启动前守卫：发现残留 `.deploy-prev-*` → 拒绝开始并提示（别清掉恢复现场）。测试 T4：`-TestFailAfterRename wtop.dll -TestFailRollback` → 备份在、旧 `.old-*` 在、日志 `rollback INCOMPLETE` 且无 `FAILED (rolled back)`；从保留备份手工拷回 → 哈希恢复、`wtop.exe selftest` 通过；T4b：有残留 `.deploy-prev-*` 时下一次部署被拒 |
 | P2 登录输出 >2048 字符时识别结果随分块方式变化 | `LoginFlow.Feed` 不再 append 后立刻截到 2048：先整段累积 → 立刻做事件判定 → **本轮没判出事件才** `TrimTextTailForScan()` 裁到 `max(最长短语-1, 4096)`（裁的是已确认不含可判定事件的旧前缀；跨块拼短语的尾巴 & 最后一行保留）。测试 `[19]`：6 种长输出（2500/3000 填充）整段 vs chunk=1/7/100/1000/2048/2049 → 结果全部一致；修复前 8 项失败（整段 `Last login + 2500` 丢失成功证据等） |
+
+### 第六轮复审修复（48adf3c → 本次）
+
+> 注：`.deploy-prev-*` 旧机制（第四/五轮）已被 `.deploy-recovery-*` + `manifest.json` 恢复记录取代；上文历史表格中的 `.deploy-prev-*` 描述是当时的实现。
+
+| 复审项 | 修复 |
+|---|---|
+| P1 回滚删除新增文件失败被忽略、仍误报完整恢复 | `Invoke-DeployRecovery` 里 `action=delete` 分支：`Remove-Item -ErrorAction Stop`（不再 `SilentlyContinue`）+ 删除后再 `Test-Path` 确认不存在；本来就不存在 = 已撤销完成；删不掉 → `catch` → `state=failed` + `lastError` + `failed` 列表。`action=restore` 分支：`.old` 改回 / 备份拷回都不可用 → 抛错记失败（不跳过当成功）。只有全部 `restored` 才 `rolled back` + 删恢复目录；否则 `rollback INCOMPLETE` + 保留记录/材料。`Manifest` 里 `state` 逐项反映 `pending/applied/restored/failed` |
+| 持久化恢复清单 + 恢复重试入口 | 新增 `app\.deploy-recovery-<stamp>\manifest.json`（`schemaVersion=1`、`target`、`step`、`items[]`：`rel/existed/backup/oldPath/action/state/lastError`），`files\` 下是旧文件备份；**改动第一个目标文件之前**创建（首次安装全部新增也有清单，`items` 全是 `existed=false/action=delete`）；写清单 = 写 `.tmp` 再改名（原子）；记录里不保存凭据内容；路径经 `Resolve-SafePath` 限制在 Target / 恢复目录内（拒绝绝对路径、盘符、`..` 越界）；清单损坏/无效 → 明确报错并保留现场。**恢复入口**：`.\deploy.ps1 -Recover`（`-Target` 指定非默认目标；`-RecoveryDir` 指定多个记录之一）——只重试恢复、不编译/不复制/不刷新快捷方式；幂等（已 restored 跳过）；完整后清理记录/备份并记 `deploy recovery ok`；不完整 exit 1 并保留；无记录 exit 0。存在未清理的恢复记录 → 部署拒绝开始（提示先 `-Recover`） |
+| P2 无 Last login 横幅时 shell 提示符与权限错误仍有分块差异 | `SessionEvidenceIndex` 改为**逐行**看：每个完整行（以 `\n` 结束）trim 后以提示符字符结尾 → 证据在该行起点；未结束的末行同规则（真实提示符无换行）；仍要求“整行以提示符字符结尾”，不是行内任意位置出现 `$/#/>`。位置仍与拒绝短语最早位置比较先后（事件顺序，不是成功优先）。`[user@host ~]$ \r\ncat: /some/file: Permission denied\r\n[user@host ~]$ ` 整段/第一行后切分/全部两段切分/逐字节 → `SessionEntered=true, AuthRejected=false`；反向 `Permission denied, please try again.\r\n[user@host ~]$ ` 所有切分 → `AuthRejected=true`。自检 `[20]` 同时覆盖生产路径（`PromptSettleMs=150` + FlowRig 可控时钟）与“无额外凭据写入” |
+| 文档 / 过期注释 | `deploy.ps1` 顶部说明重写（恢复机制、`-Recover`）；删掉旧注释“复制后核对档案没被改动，变了就还原并报错”（现为只报告、不覆盖）；README 更新部署/恢复章节、状态机第 13 条、已知限制（提示符为行级启发式，不宣称任意文本/分块绝对一致）；测试钩子与真实文件操作失败测试的区别写明（T5/T6 用句柄锁文件真实触发删除失败；`-TestFailRollback` 只验证外层失败处理） |

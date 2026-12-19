@@ -421,9 +421,14 @@ internal sealed class LoginFlow
     /// <summary>
     /// “进入会话”的正面证据在 text 里最早出现的位置（没有则 -1）：
     ///   · Last login / Last failed login 横幅（sshd 在认证通过后才打印）；
-    ///   · 或最后一个非空行看起来是 shell 提示符（以 $ # > % ~ ❯ ➜ → » λ 结尾）—— 位置按该行起点算，
-    ///     这样和拒绝短语比先后时，语义等于“拆成两块时哪块先到”。
+    ///   · 或**某一行**看起来是 shell 提示符（trim 后以 $ # > % ~ ❯ ➜ → » λ 结尾）—— 位置按该行起点算。
+    ///     每一行都要看（完整行，以 \n 结束；以及尚未结束的末行 —— 真实 shell 提示符后面没有换行），
+    ///     不能只看最后一行：否则 “提示符 → 权限错误 → 提示符”（没有 Last login 横幅）整段到达时
+    ///     只剩最后一个提示符作证据（排在 Permission denied 之后 → 误判认证拒绝），
+    ///     而同一内容先到第一行时又已经确认进入会话 —— 结果会依赖输入分块。
+    ///     判定仍要求“整行以提示符字符结尾”，不是行内任意位置出现 $/#/> 就算。
     /// 认不出的提示符只影响 everHealthy/重连；不会让超时变成功。
+    /// 这是文本启发式：一行正文恰好以提示符字符结尾也可能被当成提示符（见 README 已知限制）。
     /// </summary>
     private static int SessionEvidenceIndex(string text)
     {
@@ -434,16 +439,18 @@ internal sealed class LoginFlow
             if (i >= 0 && (best < 0 || i < best)) best = i;
         }
 
-        int end = text.Length;
-        while (end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\n' || text[end - 1] == '\r' || text[end - 1] == '\t')) end--;
-        if (end > 0)
+        int pos = 0;
+        while (true)
         {
-            int start = text.LastIndexOf('\n', end - 1) + 1;
-            var line = Program.CleanLine(text[start..end]).Trim();
+            int nl = text.IndexOf('\n', pos);
+            int lineEnd = nl < 0 ? text.Length : nl;
+            var line = Program.CleanLine(text[pos..lineEnd]).Trim();
             if (line.Length > 0 && EndsWithAny(line, ShellPromptEnds))
             {
-                if (best < 0 || start < best) best = start;
+                if (best < 0 || pos < best) best = pos;
             }
+            if (nl < 0) break;
+            pos = nl + 1;
         }
         return best;
     }
