@@ -3,24 +3,28 @@ using System.Text;
 namespace Wtop;
 
 /// <summary>
-/// 自动登录的「提示识别 + 状态机」（第二版：复审 P1-1 / P1-2 / P1-3 后按“整行分类 + 硬性时间窗”重做）。
+/// 自动登录的「提示识别 + 状态机」（第三版：复审 7b36e7a 的 4 条意见后重做）。
 ///
-/// 设计要点：
-///   · 一次提示只允许产生一种输入。提示 = **一整行**（带跨块拼行；UTF-8 用 Decoder 增量解码），
-///     同一行只判定一次；一行里同时命中「密码提示」和「验证码提示」→ 按歧义处理 —— 什么都不填并停掉自动填充。
-///     因为按整行判定，终端输出怎么分块都不会改变结果（"One-time password" + ":" 也仍是同一条歧义提示）。
-///   · 行还必须“像提示”：CleanLine 后以 `:` / `：` / `?` / `？` 结尾。文档里的 `password: xxx`（行尾不是冒号）
-///     不会被当成提示；纯文本流里这是能把“正文里出现关键词”挡掉的那一层。
-///   · 「停止填充」与「已确认登录」严格分开：
-///       - SessionEntered 只在**正向证据**（`Last login` / `Last failed login` 横幅，或 shell 提示符行）时置 true；
-///         只有它让调用方记 everHealthy / 允许自动重连。
-///       - 超时（自动填充窗口）只停填充，**绝不**当成登录成功；因此超时后出现的验证码提示 / 认证失败
-///         仍会被正常识别（前提是还在窗口内）。
-///   · 自动填充有**硬窗口** AutoFillWindowSeconds（默认 60s，从本次连接开始算），并且**先于一切匹配检查**：
-///     窗口一到就不再接收任何提示，不管有没有认出横幅 / 提示符样式。
-///   · 认证被拒（Permission denied 等，或“同种提示再次出现”）→ AuthRejected：停填充 + 调用方不再自动重连。
+/// 关心的几个状态是分开的（复盘 P1-1「未保存密码」/ P1-2「停止填充后仍要观察认证结果」）：
+///   · AutoFillAllowed   —— 还允许自动发送凭据吗？（窗口到期 / 歧义 / 被拒 / 已进入会话 之后 = false，永不重开）
+///   · StillObservingAuth—— 还要继续看认证结果吗？（进入会话 或 确认被拒 之后 = false）
+///   · SessionEntered    —— 有正向证据确认进入会话（Last login 横幅 / shell 提示符）
+///   · AuthRejected      —— 有明确认证拒绝（Permission denied / Invalid verification code …，或“同种提示再次出现”）
+///   · PasswordSent / OtpSent —— 真的自动发过密码 / 验证码（未保存密码时不置 PasswordSent）
 ///
-/// 纯逻辑、不碰 PTY：SelfTest 可以直接喂字节（含各种切分）做失败场景测试。
+/// 规则：
+///   1. 提示 = 一整行（跨块拼行，UTF-8 增量解码；终端控制序列先经 AnsiTextFilter 过滤成可见文本）。
+///      同一行同时命中「密码提示」和「验证码提示」→ 歧义 → 谁都不填、停掉自动填充。
+///      候选还要“冒号/问号结尾 + 命中关键词 + 后面静默 ≥ PromptSettleMs（Tick 确认）”。
+///   2. **没有保存密码就不发密码**：仍识别“密码提示”（参与歧义判定、记 PasswordPromptSeen），
+///      但不产生 SendPassword、不置 PasswordSent、不发空回车、也不把重复密码提示当“被拒”；验证码照常自动填。
+///   3. **自动填充窗口（默认 60s，先于一切匹配检查）到期只关“填充”**；认证结果继续观察：
+///      之后再出现明确拒绝仍记 AuthRejected（调用方据此不再重连）；再出现 Last login / 提示符仍可确认进入会话。
+///   4. 进入会话（SessionEntered）之后不再观察——远端命令输出的 Permission denied 不是 SSH 认证失败。
+///   5. “双因素”普通说明（如 "Please set up two-factor authentication…"）不算拒绝；重复的验证码**提示**
+///      才按“提示再次出现（被拒）”处理（结构性判断：整行像提示 + 命中验证码关键词 + 已 OtpSent）。
+///
+/// 纯逻辑、不碰 PTY：SelfTest 用可控时钟 + 字节块直接测；发送闸门与写入见 InjectionGate / AutoFillInjector。
 /// </summary>
 internal sealed class LoginFlow
 {
@@ -29,47 +33,56 @@ internal sealed class LoginFlow
         None,
         SendPassword,
         SendOtp,
-        /// <summary>停止自动填充（看 StopReason / SessionEntered / AuthRejected）。</summary>
+        /// <summary>状态变化（停止自动填充 / 认证被拒 / 进入会话）——调用方按 StopReason/AuthRejected/SessionEntered 记日志。</summary>
         Stop,
     }
 
+    private readonly bool _hasPassword; // 是否保存了密码（null 或空字符串 = 没存；不 Trim，含空格的密码算保存了）
     private readonly string[] _pwdPatterns;
     private readonly string[] _otpPatterns;
     private readonly Func<DateTime> _now;
     private readonly DateTime _startedAt;
     private readonly Decoder _decoder = Encoding.UTF8.GetDecoder();
+    private readonly AnsiTextFilter _ansi = new();
     private readonly Queue<Step> _pending = new();
 
-    private string _line = "";        // 当前未结束的行（跨块累积）
+    private string _line = "";        // 当前未结束的“可见行”（跨块累积；控制序列已过滤）
     private bool _lineConsumed;       // 当前行已作为提示判定过（同一行不重复触发）
-    private string? _candidateLine;   // “像提示且命中关键词”的候选行 —— 要等它后面出现静默（PromptSettleMs）才算提示
+    private string? _candidateLine;   // “像提示且命中关键词”的候选行 —— 等后面静默（PromptSettleMs）才算提示
     private DateTime _lastDataAt;     // 最近一次收到输出字节的时间（判断“提示后静默”）
-    private string _textTail = "";    // 最近文本（用于 Last login / 认证失败短语判断，可跨块）
-    private DateTime _lastCredentialSentAt;
-    private bool _signaledStop;
+    private string _textTail = "";    // 最近可见文本（Last login / 认证失败短语判断，可跨块）
 
     public bool PasswordSent { get; private set; }
     public bool OtpSent { get; private set; }
+    /// <summary>见过“像密码提示”的行（不管有没有保存密码）——诊断用。</summary>
+    public bool PasswordPromptSeen { get; private set; }
     public bool SessionEntered { get; private set; }
     public bool AuthRejected { get; private set; }
+    /// <summary>认证被拒的具体原因（AuthRejected=true 时非空）。</summary>
+    public string? AuthRejectedReason { get; private set; }
+    /// <summary>自动填充停止的原因（窗口到期 / 歧义 / 被拒 / 进入会话）；与后续 AuthRejected 可能同时存在。</summary>
     public string? StopReason { get; private set; }
     public string? LastMatchedPattern { get; private set; }
 
-    /// <summary>自动填充硬窗口（秒）：从本次连接开始算，超过就再也不自动填（先于一切匹配检查，不依赖样式识别）。</summary>
+    /// <summary>自动填充是否还允许（窗口到期/歧义/被拒/进入会话之后 = false，永不重开）。</summary>
+    public bool AutoFillAllowed { get; private set; } = true;
+
+    /// <summary>是否还允许自动发送凭据（= 允许填充 且 未进入会话 且 未被拒）。写入前要复查它。</summary>
+    public bool CanAutoFill => AutoFillAllowed && !SessionEntered && !AuthRejected;
+
+    /// <summary>是否还要继续观察认证结果（进入会话 或 确认被拒 之后 = false）。</summary>
+    public bool StillObservingAuth => !SessionEntered && !AuthRejected;
+
+    /// <summary>自动填充硬窗口（秒）：从本次连接开始算；到期只关填充，不判成功也不判失败。</summary>
     public int AutoFillWindowSeconds { get; set; } = 60;
 
-    /// <summary>
-    /// “像提示”的行要再静默这么久（毫秒）才被确认为提示（调用方用定时器调 Tick()）。
-    /// 提示 = 以冒号/问号结尾、命中关键词、**且后面出现停顿（ssh 在等你输入）**；
-    /// 文档里那种 “password: hunter2” 后面紧跟文字（没有停顿）→ 候选被作废，不当作提示。
-    /// 设为 0 时退化为“到冒号就立即判定”（仅供单测做同步验证）。
-    /// </summary>
+    /// <summary>“像提示”的行要再静默这么久（毫秒）才被确认为提示（调用方用定时器调 Tick()）；0 = 同步模式（仅测试用）。</summary>
     public int PromptSettleMs { get; set; } = 150;
 
-    /// <summary>状态机是否还允许自动填充（未进入会话 / 未被拒 / 未停止）。写入前要复查它。</summary>
-    public bool CanAutoFill => !SessionEntered && !AuthRejected && StopReason is null;
-
     public bool HasPending => _pending.Count > 0;
+
+    /// <summary>诊断通知（例如“看到密码提示但没存密码 -> 不注入”）；不参与状态。可为 null。</summary>
+    public Action<string>? OnNotice { get; set; }
 
     private static readonly string[] AuthRejectedPhrases =
     {
@@ -92,7 +105,7 @@ internal sealed class LoginFlow
         "Last failed login",
     };
 
-    /// <summary>shell 提示符常见结尾字符（CleanLine+Trim 后的最后一行）。</summary>
+    /// <summary>shell 提示符常见结尾字符（可见文本最后一行，Trim 后）。</summary>
     private static readonly char[] ShellPromptEnds = { '$', '#', '>', '%', '~', '❯', '➜', '→', '»', 'λ' };
 
     /// <summary>「像提示」的行尾：冒号/问号（中英文）。</summary>
@@ -102,6 +115,7 @@ internal sealed class LoginFlow
     {
         _now = now ?? (() => DateTime.UtcNow);
         _startedAt = _now();
+        _hasPassword = !string.IsNullOrEmpty(profile.Password); // 不 Trim：空串/空白串要区分开
         _pwdPatterns = (profile.PasswordPatterns.Count > 0 ? profile.PasswordPatterns : PromptDetector.DefaultPasswordPatterns.ToList())
             .Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
         _otpPatterns = (profile.Patterns.Count > 0 ? profile.Patterns : PromptDetector.DefaultPatterns.ToList())
@@ -112,52 +126,67 @@ internal sealed class LoginFlow
     public Step Feed(ReadOnlySpan<byte> data)
     {
         if (data.Length == 0) return NextPending();
-        if (!CanAutoFill) return NextPending();
+        if (!StillObservingAuth) return NextPending();
 
         _lastDataAt = _now();
         var text = Decode(data);
-        _textTail += text;
-        if (_textTail.Length > 2048) _textTail = _textTail[^2048..];
-
-        // 0) 自动填充硬窗口 —— 最先检查，先于一切匹配 / 识别（不依赖是否认出横幅或提示符样式）。
-        //    到点只是“停止填充”；不设 SessionEntered（那要正向证据）。
-        if ((_now() - _startedAt).TotalSeconds >= AutoFillWindowSeconds)
+        var visible = _ansi.Feed(text);
+        if (visible.Length > 0)
         {
-            SignalStop("auto-fill window expired (" + AutoFillWindowSeconds + "s)");
-            return NextPending();
+            _textTail += visible;
+            if (_textTail.Length > 2048) _textTail = _textTail[^2048..];
         }
 
-        // 1) 认证失败迹象 → 停填充，调用方据此也不再自动重连
+        // 0) 自动填充硬窗口 —— 先于一切匹配检查。到期只关“填充”；认证结果继续观察（下面 2/3 步照走）。
+        if (AutoFillAllowed && (_now() - _startedAt).TotalSeconds >= AutoFillWindowSeconds)
+            CloseAutoFill("auto-fill window expired (" + AutoFillWindowSeconds + "s)");
+
+        // 1) 明确认证拒绝信息 → AuthRejected（停止填充 + 调用方不再重连）。即使在窗口到期后 / 填充已停也要记。
         foreach (var phrase in AuthRejectedPhrases)
         {
             if (_textTail.Contains(phrase, StringComparison.OrdinalIgnoreCase))
             {
-                AuthRejected = true;
-                SignalStop("auth rejected: " + phrase);
+                Reject("auth rejected: " + phrase);
                 return NextPending();
             }
         }
-        if (OtpSent && (Contains(_textTail, "2nd factor") || Contains(_textTail, "two-factor") || Contains(_textTail, "two factor")))
-        {
-            AuthRejected = true;
-            SignalStop("auth rejected: 2nd factor prompt appeared again (code rejected / seed outdated)");
-            return NextPending();
-        }
 
-        // 2) 「已确认登录」的正向证据：Last login 横幅 / shell 提示符行。只有这里把 SessionEntered 置 true。
+        // 2) 正向证据：Last login 横幅 / shell 提示符行 → 已确认进入会话 → 不再观察、不再填充。
         if (LooksLikeSessionEntered(_textTail))
         {
-            SessionEntered = true;
-            SignalStop("session entered");
+            EnterSession();
             return NextPending();
         }
 
-        // 3) 按整行统一分类（跨块拼行；同一行只判定一次）
-        ProcessText(text);
+        // 3) 提示分类（只在还允许自动填充时）
+        if (AutoFillAllowed) ProcessText(visible);
         return NextPending();
     }
 
     public Step NextPending() => _pending.Count > 0 ? _pending.Dequeue() : Step.None;
+
+    /// <summary>
+    /// 定时器调用：① 硬窗口到期（即使没有任何新输出）→ 关填充；② 候选提示行后面静默够了 → 确认并判定。
+    /// </summary>
+    public Step Tick()
+    {
+        if (AutoFillAllowed && (_now() - _startedAt).TotalSeconds >= AutoFillWindowSeconds)
+        {
+            CloseAutoFill("auto-fill window expired (" + AutoFillWindowSeconds + "s)");
+            return NextPending();
+        }
+        if (!AutoFillAllowed) return NextPending();
+        if (_candidateLine is null || PromptSettleMs <= 0) return NextPending();
+        if (_ansi.HasPending) return NextPending(); // 控制序列还没收完（跨块）→ 保守：先不确认提示
+        if ((_now() - _lastDataAt).TotalMilliseconds < PromptSettleMs) return NextPending();
+
+        var line = _candidateLine;
+        _candidateLine = null;
+        _line = ""; // 这一行已作为提示处理完；后续可见字符从头算（直到下一个换行）
+        _lineConsumed = false;
+        ClassifyLine(line);
+        return NextPending();
+    }
 
     private string Decode(ReadOnlySpan<byte> data)
     {
@@ -168,6 +197,7 @@ internal sealed class LoginFlow
         return new string(chars);
     }
 
+    /// <summary>处理“可见文本”（已经过 AnsiTextFilter）：按行拼、找“像提示”的候选/立即判定。</summary>
     private void ProcessText(string text)
     {
         foreach (char c in text)
@@ -175,7 +205,7 @@ internal sealed class LoginFlow
             if (!CanAutoFill) return;
             if (c == '\n')
             {
-                // 行被换行结束 = 这一行已经完整：若它是“像提示且命中关键词”的候选 → 现在可以判定。
+                // 行被换行结束：若它是“像提示且命中关键词”的候选 → 现在可以判定。
                 if (_candidateLine is not null)
                 {
                     var cand = _candidateLine;
@@ -196,7 +226,7 @@ internal sealed class LoginFlow
 
             if (_candidateLine is not null)
             {
-                // 已有一个“像提示”的候选：后面只允许空白；再来非空白字符 = 这一行还在继续（不是提示后的停顿）→ 候选作废。
+                // 已有候选：后面只允许空白；再来非空白可见字符 = 这一行还在继续（不是提示后的停顿）→ 候选作废。
                 if (char.IsWhiteSpace(c)) continue;
                 _candidateLine = null;
             }
@@ -208,7 +238,7 @@ internal sealed class LoginFlow
 
             if (PromptSettleMs <= 0)
             {
-                // 测试模式：到冒号/问号就立即判定（同步）。
+                // 同步模式（测试用）：到冒号/问号就立即判定。
                 _lineConsumed = true;
                 ClassifyLine(clean);
                 if (!CanAutoFill) return;
@@ -217,34 +247,10 @@ internal sealed class LoginFlow
             }
             else
             {
-                // 生产模式：先记候选，等 Tick() 看到后面静默了再判定（文档里 “password: xxx” 不会命中）。
+                // 生产模式：先记候选，等 Tick() 看到后面静默了再判定。
                 _candidateLine = clean;
             }
         }
-    }
-
-    /// <summary>
-    /// 定时器调用：候选提示行后面若已静默 ≥ PromptSettleMs → 确认它是一条提示并判定。
-    /// （提示 = 以冒号/问号结尾 + 命中关键词 + 后面 ssh 在等你输入、没有更多输出。）
-    /// </summary>
-    public Step Tick()
-    {
-        if (!CanAutoFill) return NextPending();
-        // 硬窗口在这里也要兜底：候选提示若是在窗口边缘来的，静默确认时同样可能已经过期。
-        if ((_now() - _startedAt).TotalSeconds >= AutoFillWindowSeconds)
-        {
-            SignalStop("auto-fill window expired (" + AutoFillWindowSeconds + "s)");
-            return NextPending();
-        }
-        if (_candidateLine is null || PromptSettleMs <= 0) return NextPending();
-        if ((_now() - _lastDataAt).TotalMilliseconds < PromptSettleMs) return NextPending();
-
-        var line = _candidateLine;
-        _candidateLine = null;
-        _line = ""; // 这一行已作为提示处理完；后续字符从头算（直到下一个换行）
-        _lineConsumed = false;
-        ClassifyLine(line);
-        return NextPending();
     }
 
     private bool MatchesAny(string line)
@@ -254,7 +260,7 @@ internal sealed class LoginFlow
         return false;
     }
 
-    /// <summary>把一“行”当作提示候选统一分类；返回是否产生了动作（发送 / 停止）。</summary>
+    /// <summary>把一“行”当作提示候选统一分类；返回是否被当作提示处理了（产生动作或记了“见过提示”）。</summary>
     private bool ClassifyLine(string line)
     {
         bool isPwd = false, isOtp = false;
@@ -269,58 +275,92 @@ internal sealed class LoginFlow
         {
             // 同一个提示同时含两类关键词 → 歧义：谁都不填、停掉自动填充（“一次提示只产生一种输入”）。
             LastMatchedPattern = pwdPat + " / " + otpPat;
-            SignalStop("ambiguous prompt: same line matches both password and OTP patterns -> not injecting anything");
+            CloseAutoFill("ambiguous prompt: same line matches both password and OTP patterns -> not injecting anything");
             return true;
         }
-
-        // 已经发过这种凭据、同种提示又出现 → 被拒了（服务器可能只是再问一遍，不打印 Permission denied）。
-        if (isPwd && PasswordSent)
-        {
-            AuthRejected = true;
-            SignalStop("auth rejected: password prompt appeared again after injecting password (wrong password?)");
-            return true;
-        }
-        if (isOtp && OtpSent)
-        {
-            AuthRejected = true;
-            SignalStop("auth rejected: verification prompt appeared again after injecting code (code rejected / seed outdated?)");
-            return true;
-        }
-
-        LastMatchedPattern = isPwd ? pwdPat : otpPat;
-        _lastCredentialSentAt = _now();
-        _textTail = ""; // 旧文本不再参与后续短语判定
 
         if (isPwd)
         {
+            PasswordPromptSeen = true;
+            LastMatchedPattern = pwdPat;
+            if (!_hasPassword)
+            {
+                // 档案没保存密码：识别到提示但不自动发（也不发空回车）→ 交给用户手输；
+                // 之后的验证码提示照常自动填；重复的密码提示也不当作“自动密码被拒”。
+                _textTail = "";
+                OnNotice?.Invoke($"password prompt seen (pattern={pwdPat}) but no password saved -> not injecting (user types it)");
+                return true;
+            }
+            if (PasswordSent)
+            {
+                // 已自动发过密码、同种提示又出现 → 服务器没接受（CERN 有时只是再打一遍提示，不打印 Permission denied）。
+                Reject("auth rejected: password prompt appeared again after injecting password (wrong password?)");
+                return true;
+            }
+            _textTail = "";
             PasswordSent = true;
             _pending.Enqueue(Step.SendPassword);
+            return true;
         }
-        else
+
+        // isOtp
+        LastMatchedPattern = otpPat;
+        if (OtpSent)
         {
-            OtpSent = true;
-            _pending.Enqueue(Step.SendOtp);
+            // 已发过验证码、又出现“像提示”的验证码行 → 被拒 / 种子过期（普通 announcement 不在此列）。
+            Reject("auth rejected: verification prompt appeared again after injecting code (code rejected / seed outdated?)");
+            return true;
         }
+        _textTail = "";
+        OtpSent = true;
+        _pending.Enqueue(Step.SendOtp);
         return true;
     }
 
-    /// <summary>停止自动填充（幂等）。清掉还没执行的动作，只发一次 Stop 信号。不改变“是否已确认登录”。</summary>
-    private void SignalStop(string reason)
+    /// <summary>关掉自动填充（窗口到期 / 歧义）：只关“填充”；不动 SessionEntered/AuthRejected，继续观察认证结果。</summary>
+    private void CloseAutoFill(string reason)
     {
-        if (StopReason is null)
-        {
-            StopReason = reason;
-            _pending.Clear();
-        }
-        if (!_signaledStop)
-        {
-            _signaledStop = true;
-            _pending.Enqueue(Step.Stop);
-        }
+        if (!AutoFillAllowed) return;
+        AutoFillAllowed = false;
+        StopReason ??= reason;
+        _candidateLine = null;
+        _line = "";
+        _lineConsumed = false;
+        _pending.Clear();
+        _pending.Enqueue(Step.Stop);
     }
 
-    private static bool Contains(string text, string phrase) =>
-        text.Contains(phrase, StringComparison.OrdinalIgnoreCase);
+    /// <summary>确认进入会话（正向证据）：关填充、停止观察。</summary>
+    private void EnterSession()
+    {
+        SessionEntered = true;
+        if (AutoFillAllowed)
+        {
+            AutoFillAllowed = false;
+            StopReason ??= "session entered";
+        }
+        _candidateLine = null;
+        _pending.Clear();
+        _pending.Enqueue(Step.Stop);
+    }
+
+    /// <summary>确认认证被拒：记录原因、关填充、停止观察（此后不再把远端输出当认证信号）。</summary>
+    private void Reject(string reason)
+    {
+        if (AuthRejected) return;
+        AuthRejected = true;
+        AuthRejectedReason = reason;
+        if (AutoFillAllowed)
+        {
+            AutoFillAllowed = false;
+            StopReason ??= reason;
+        }
+        _candidateLine = null;
+        _line = "";
+        _lineConsumed = false;
+        _pending.Clear();
+        _pending.Enqueue(Step.Stop);
+    }
 
     private static bool EndsWithAny(string s, char[] ends) => s.Length > 0 && Array.IndexOf(ends, s[^1]) >= 0;
 
@@ -328,7 +368,7 @@ internal sealed class LoginFlow
     /// 是否已“进入会话”（正向证据）：
     ///   · Last login / Last failed login 横幅（sshd 在认证通过后才打印）；
     ///   · 或最后一行看起来是 shell 提示符（去掉尾部空行后，以 $ # > % ~ ❯ ➜ → » λ 结尾）。
-    /// 这只是“已确认登录”的**必要证据**之一；认不出的提示符只影响 everHealthy/重连，不会让填充超时变成功。
+    /// 认不出的提示符只影响 everHealthy/重连；不会让超时变成功。
     /// </summary>
     private static bool LooksLikeSessionEntered(string text)
     {
@@ -345,9 +385,11 @@ internal sealed class LoginFlow
 }
 
 /// <summary>
-/// 自动填充的“检查 + 写入”原子闸门（复审 P1-4）：状态机一停（进入会话 / 被拒 / 超时 / 连接结束）就取消
-/// 还没写出去的任务，并且**真正写入前在锁内复查状态** —— 不能出现“等时间窗的 OTP 任务醒来后把验证码打进已登录终端”。
-/// 状态机的 Feed 与写入共用同一把锁，所以“停止”与“写入”不会交错。
+/// 自动填充的“检查 + 写入”原子闸门：状态机一停（进入会话 / 被拒 / 超时 / 连接结束）就取消还没写出去的任务，
+/// 并且**真正写入前在锁内复查状态** —— 不能出现“等时间窗的 OTP 任务醒来后把验证码打进已登录终端”。
+/// 状态机的 Feed/Tick 与写入共用同一把锁，所以“停止”与“写入”不会交错；
+/// 观察状态的后续更新（窗口到期后又看到 Permission denied 等）只改 AuthRejected/AuthRejectedReason，
+/// 不会把已关闭的 AutoFillAllowed 重新打开。
 /// </summary>
 internal sealed class InjectionGate
 {
@@ -383,7 +425,7 @@ internal sealed class InjectionGate
         }
     }
 
-    /// <summary>在锁内调 flow.Tick()（定时器用：确认“提示后静默”的候选行），并取出这轮产生的全部动作。</summary>
+    /// <summary>在锁内调 flow.Tick()（定时器用：窗口到期 / 确认“提示后静默”的候选行），并取出这轮产生的全部动作。</summary>
     public List<LoginFlow.Step> Tick(LoginFlow flow)
     {
         lock (_gate)
@@ -401,10 +443,7 @@ internal sealed class InjectionGate
         }
     }
 
-    /// <summary>
-    /// 在锁内复查状态（未取消、已取消？）后执行写入动作。返回是否真的写了。
-    /// 写入用 Action 包起来：调用方在委托里调用 runner.WriteInput。
-    /// </summary>
+    /// <summary>在锁内复查状态（未取消 + flow 仍允许填充）后执行写入动作。返回是否真的写了。</summary>
     public bool TryWrite(LoginFlow flow, Action write)
     {
         lock (_gate)

@@ -303,85 +303,29 @@ public static class Program
             Log.Info("wtop", $"profile={profile.Name} attempt #{reconnectCount + 1} starting{nodeTag}");
 
             using var runner = new PtyRunner();
-            var flow = new LoginFlow(profile);
-            var gate = new InjectionGate(); // 自动填充的“检查+写入”原子闸门（取消未完成的任务，防竞态）
-            var password = profile.Password ?? "";
-
-            // 处理状态机产出的动作：密码/验证码各只发一次；停止即取消未写出的任务。
-            void HandleSteps(List<LoginFlow.Step> steps)
+            var flow = new LoginFlow(profile)
             {
-                foreach (var step in steps)
-                {
-                    if (step == LoginFlow.Step.SendPassword)
-                    {
-                        // 注意：密码不写进调试日志。
-                        PtyRunner.Debug($"password prompt detected ({flow.LastMatchedPattern}) -> injecting");
-                        Log.Info("wtop", $"password prompt detected (pattern={flow.LastMatchedPattern}) -> injecting");
-                        _ = Task.Run(() =>
-                        {
-                            try
-                            {
-                                // 锁内复查状态后才写：状态机若已停（会话/被拒/超时/连接结束）就不写。
-                                if (gate.TryWrite(flow, () => runner.WriteInput(Encoding.UTF8.GetBytes(password + "\r"))))
-                                    Log.Info("wtop", "password injected");
-                                else
-                                    Log.Info("wtop", "password inject skipped: auto-fill stopped/cancelled before write");
-                            }
-                            catch (Exception ex)
-                            {
-                                Console.Error.WriteLine("[wtop] " + ex.Message);
-                                Log.Error("wtop", $"password inject failed: {ex.Message}");
-                            }
-                        });
-                    }
-                    else if (step == LoginFlow.Step.SendOtp)
-                    {
-                        PtyRunner.Debug($"otp prompt detected ({flow.LastMatchedPattern}) -> injecting");
-                        Log.Info("wtop", $"otp prompt detected (pattern={flow.LastMatchedPattern}) -> injecting otp (secret={Log.Mask(profile.Secret)})");
+                // 看到密码提示但档案没存密码 → 不自动注入（交给用户手输）；记一行日志便于核对。
+                OnNotice = msg => Log.Info("wtop", msg),
+            };
+            var injector = new AutoFillInjector(
+                flow,
+                profile.Password,
+                ct => Totp.NowFresh(profile.Digits, profile.Period, profile.Algorithm, key, ct: ct),
+                Log.Mask(profile.Secret),
+                write: bytes => runner.WriteInput(bytes),
+                info: msg => { PtyRunner.Debug(msg); Log.Info("wtop", msg); },
+                warn: msg => Log.Warn("wtop", msg),
+                error: msg => Log.Error("wtop", msg));
 
-                        // 放到后台线程算：如果要等下一个时间窗，绝不能卡住输出转发。
-                        // 等待期间随时可能被取消（用户手动输了验证码并登录成功 / 被拒 / 超时 / 连接结束）——
-                        // 取消后绝不能把验证码写进已经登录的终端。
-                        _ = Task.Run(() =>
-                        {
-                            try
-                            {
-                                var code = Totp.NowFresh(profile.Digits, profile.Period, profile.Algorithm, key, ct: gate.Token);
-                                if (gate.TryWrite(flow, () => runner.WriteInput(Encoding.ASCII.GetBytes(code + "\r"))))
-                                    Log.Info("wtop", "otp injected");
-                                else
-                                    Log.Info("wtop", "otp inject skipped: auto-fill stopped/cancelled before write");
-                            }
-                            catch (OperationCanceledException)
-                            {
-                                Log.Info("wtop", "otp inject cancelled (auto-fill stopped before write)");
-                            }
-                            catch (Exception ex)
-                            {
-                                Console.Error.WriteLine("[wtop] " + ex.Message);
-                                Log.Error("wtop", $"otp inject failed: {ex.Message}");
-                            }
-                        });
-                    }
-                    else if (step == LoginFlow.Step.Stop)
-                    {
-                        gate.Cancel(); // 取消还没写出去的注入任务
-                        if (flow.AuthRejected)
-                            Log.Warn("wtop", $"auto-fill stopped: {flow.StopReason} -> 不再自动重连");
-                        else if (flow.SessionEntered)
-                            Log.Info("wtop", $"session entered ({flow.StopReason}) -> auto-fill disabled");
-                        else
-                            Log.Warn("wtop", $"auto-fill stopped: {flow.StopReason}");
-                    }
-                }
-            }
-
-            // 提示识别与自动填充的状态机都在 LoginFlow 里（见 LoginFlow.cs）：
-            //   · 按“整行”统一分类（跨块拼行，同一行只判定一次）：同一行同时命中密码+验证码 → 歧义 → 谁都不填；
+            // 提示识别与自动填充的状态机在 LoginFlow（见 LoginFlow.cs）；动作 → 发送闸门/写入在 AutoFillInjector：
+            //   · 按“整行”统一分类（跨块拼行；AnsiTextFilter 先把终端控制序列过滤成可见文本）：
+            //     同一行同时命中密码+验证码 → 歧义 → 谁都不填；
             //   · 提示 = 冒号/问号结尾、命中关键词、且后面静默 ≥150ms（定时器 Tick 确认；文档里的 “password: xxx” 不算）；
-            //   · 只有正向证据（Last login / shell 提示符）才算 SessionEntered；超时只停填充，不算登录成功；
-            //   · 自动填充有硬窗口（60s，先于一切匹配检查）——不依赖样式识别；认证被拒 → AuthRejected → 不自动重连；
-            //   · 注入任务可被取消：状态机一停（会话/被拒/超时/退出）就 Cancel，真正写入前在锁内复查状态。
+            //   · 没保存密码：识别密码提示但不发（不发空回车），验证码照常自动填；
+            //   · 自动填充硬窗口 60s（先于匹配检查）到期只停填充；认证结果继续观察（超时后的 Permission denied 仍记拒绝）；
+            //   · 只有正向证据（Last login / shell 提示符）才算 SessionEntered；进入会话后不再观察（远端 Permission denied 不算认证失败）；
+            //   · 注入任务可取消：状态机一停就 Cancel，真正写入前在锁内复查状态。
             runner.OnLog = msg => Console.Error.WriteLine("[wtop] " + msg);
             runner.OnOutput = (buffer, count) =>
             {
@@ -403,17 +347,18 @@ public static class Program
                     }
                 }
 
-                // 整段输出在锁内喂状态机；可能一次产生多个动作（例：拼行后同时出现密码提示与验证码提示）。
-                HandleSteps(gate.Feed(flow, new ReadOnlySpan<byte>(buffer, 0, count)));
+                // 整段输出在（状态机+闸门的）锁内喂进去；动作由 injector 处理（写前复查、可取消）。
+                injector.Feed(new ReadOnlySpan<byte>(buffer, 0, count));
             };
 
-            // 定时确认“提示后静默”的候选行（提示 = 冒号/问号结尾 + 命中关键词 + 后面 ssh 在等你输入）。
+            // 定时：窗口到期（没有新输出也要触发）/ 确认“提示后静默”的候选行。
             using var tickTimer = new System.Threading.Timer(_ =>
             {
-                try { HandleSteps(gate.Tick(flow)); } catch { /* 定时器回调不能抛 */ }
+                try { injector.Tick(); } catch { /* 定时器回调不能抛 */ }
             }, null, 50, 50);
+
             int exitCode = runner.Run(attemptCommand);
-            gate.Cancel(); // 连接结束：取消还没写出去的任务
+            injector.Cancel(); // 连接结束：取消还没写出去的任务
             PtyRunner.Debug($"child exited code={exitCode}");
             var lifetime = DateTime.Now - attemptStart;
             var sinceOutput = (int)(DateTime.Now - lastOutputAt).TotalSeconds;
@@ -424,7 +369,7 @@ public static class Program
                 everHealthy = true;
                 delaySeconds = 1; // 这一场真登录成功了，重连退避清零
             }
-            Log.Info("wtop", $"child exited code={exitCode} sessionEntered={flow.SessionEntered} authRejected={flow.AuthRejected} passwordSent={flow.PasswordSent} otpSent={flow.OtpSent} session={(int)lifetime.TotalMinutes}m{lifetime.Seconds}s lastOutput={sinceOutput}s ago everHealthy={everHealthy} stop={flow.StopReason ?? "-"}");
+            Log.Info("wtop", $"child exited code={exitCode} sessionEntered={flow.SessionEntered} authRejected={flow.AuthRejected} authRejectedReason={flow.AuthRejectedReason ?? "-"} passwordSent={flow.PasswordSent} otpSent={flow.OtpSent} autoFillAllowed={flow.AutoFillAllowed} session={(int)lifetime.TotalMinutes}m{lifetime.Seconds}s lastOutput={sinceOutput}s ago everHealthy={everHealthy} stop={flow.StopReason ?? "-"}");
 
             var decision = DecideAfterExit(exitCode, autoReconnect, reconnectCount, maxReconnect,
                 flow.SessionEntered, flow.AuthRejected, everHealthy, flow.PasswordSent, flow.OtpSent, nodePicker is not null);
@@ -433,7 +378,7 @@ public static class Program
             {
                 if (flow.AuthRejected)
                 {
-                    Log.Warn("wtop", $"exit: authentication rejected ({flow.StopReason}) -> no auto-reconnect (code={exitCode})");
+                    Log.Warn("wtop", $"exit: authentication rejected ({flow.AuthRejectedReason ?? flow.StopReason}) -> no auto-reconnect (code={exitCode})");
                     Console.Write("\r\n[wtop] 认证被拒绝（密码或验证码不对 / 种子过期），已停止自动填充，不再自动重连。请检查密码或密钥。\r\n");
                 }
                 else

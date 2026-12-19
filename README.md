@@ -291,47 +291,64 @@ wtop --lang zh list      # 只影响本次调用
   会弹窗问要不要**一起更新**（只改 Uri/Issuer/Account/Secret/Digits/Period/Algorithm，命令/密码不动）。
 - 验证：`wtop code cern`，或管理器里「复制验证码」；换完记得 `wtop ssh cern` 试一次登录。
 
-## 自动登录的判定（LoginFlow 状态机 v2）
+## 自动登录的判定（LoginFlow 状态机 v3）
 
-自动填密码 / 验证码的判定收在可单测的状态机里（`src\LoginFlow.cs`）；注入的“检查+写入”原子闸门在
-`InjectionGate`（同文件）。规则（经两轮审查修订）：
+自动填密码 / 验证码的判定收在可单测的状态机里（`src\LoginFlow.cs`）；注入的“检查+写入”原子闸门是
+`InjectionGate`（同文件）；把动作接到真实写入 + 定时 Tick 的是 `AutoFillInjector`（`src\AutoFillInjector.cs`）；
+终端控制序列由 `AnsiTextFilter`（`src\AnsiTextFilter.cs`）流式过滤成可见文本。规则（第三轮审查修订）：
 
-1. **“提示”= 一整行**：输出按 UTF-8 增量解码、跨块拼行；一行只判定一次。同一行同时命中「密码提示」和
-   「验证码提示」→ 歧义 → 什么都不填、停掉本场自动填充（`One-time password:` 含 `password:` 和
-   `one-time password`）。因为按整行判定，**怎么切分输出块都不改变结果**（`wtop selftest` 对
-   `One-time password: ` / `Password: ` / `Your 2nd factor (pezhao): ` 在**每一个字节切分点**都做了对比）。
+1. **“提示”= 一整行可见文本**：输出按 UTF-8 增量解码 → `AnsiTextFilter` 过滤终端控制序列 → 跨块拼行；
+   一行只判定一次。同一行同时命中「密码提示」和「验证码提示」→ 歧义 → 什么都不填、停掉本场自动填充。
+   因为按整行判定，**怎么切分输出块都不改变结果**（自检对 `One-time password: ` / `Password: ` /
+   `Your 2nd factor (pezhao): ` 的**每个字节切分点**都比对过）。
 2. **“像提示”还要“后面静默”**：行要（CleanLine 后）以 `:` / `：` / `?` / `？` 结尾、命中关键词，**并且**
-   后面约 150ms 没有更多输出（`PromptSettleMs`，由 50ms 定时器 `Tick()` 确认；ssh 在等你输入才会停）。
-   所以正文里的 `password: hunter2`（后面紧跟文字）不会当成提示；冒号后马上又来文字 → 候选作废。
-3. **「停止填充」与「已确认登录」分开**：
-   - `SessionEntered` 只在**正向证据**时置 true：`Last login` / `Last failed login` 横幅，或最后一行像
-     shell 提示符（以 `$ # > % ~ ❯ ➜ → » λ` 结尾）。只有它让调用方记 `everHealthy`、允许自动重连。
-   - **超时只停填充，绝不算登录成功**（没有“等 10 秒没被拒就当成功”这种兜底）；超时后若还有窗口内的
-     验证码提示 / 认证失败信息，仍会被正常识别。
-4. **硬窗口先于匹配**：`AutoFillWindowSeconds = 60`（从本次连接开始算）。`Feed()` / `Tick()` 一进来就先查
-   窗口 —— 过期 → 停填充（`auto-fill window expired`），不再看任何提示/横幅/提示符样式。
-   也就是说：即使完全认不出登录成功的提示符（密钥登录 + 奇怪风格的 prompt），到 60 秒也一定停。
-5. **认证被拒就停**：`Permission denied` / `Authentication failed` / `Login incorrect` /
-   `Too many authentication failures` / `Access denied` / `Invalid verification code` 等，或者**同种提示
-   又出现一次**（CERN 密码错时只是把 `Password:` 再打一遍；验证码被拒时 `Your 2nd factor` 再出现）→
-   `AuthRejected`：停填充 + 不再自动重连。ssh 进程保持运行，可手动输入继续。
-6. **注入任务可取消、写前复查**：密码/验证码的写入在后台任务里做（验证码可能要等下一个时间窗
-   `Totp.NowFresh(..., ct)`）；状态机一停（会话 / 被拒 / 过期 / 连接结束）→ `InjectionGate.Cancel()`：
-   等待中的任务被取消，真正 `WriteInput` 前在锁内复查 `flow.CanAutoFill` + 取消标志（`TryWrite`），
-   `Feed` 与写入共用同一把锁 → 不会把验证码写进已经登录的终端。
-7. 退出后要不要重连由 `DecideAfterExit()` 判定（纯函数）：认证被拒 → 退出；从没登录过且连提示都没见到
+   后面约 150ms 没有更多输出（`PromptSettleMs`，由 50ms 定时器 `Tick()` 确认）。正文里的
+   `password: hunter2`（后面紧跟文字）不会被当成提示；冒号后马上又来文字 → 候选作废。
+   **终端控制序列不算正文**：`\x1b[?25h`、`\x1b[1;31m…\x1b[0m`、`\x1b]0;title\x07` 等会被过滤（跨块也行），
+   不会让候选失效；不完整的序列保守处理（`HasPending` 时 `Tick` 不确认提示）。
+3. **五个状态分开**（第三轮复审 P1-1 / P1-2）：
+   - `AutoFillAllowed` —— 还允许自动发凭据吗？窗口到期 / 歧义 / 被拒 / 进入会话之后 = false，**永不重开**；
+   - `StillObservingAuth` —— 还要继续看认证结果吗？进入会话 或 确认被拒 之后 = false；
+   - `SessionEntered` —— 正向证据（`Last login` / `Last failed login` 横幅，或 shell 提示符行：
+     `$ # > % ~ ❯ ➜ → » λ` 结尾）。只有它让调用方记 `everHealthy`、允许掉线重连；
+   - `AuthRejected` / `AuthRejectedReason` —— 明确认证拒绝（`Permission denied` / `Authentication failed` /
+     `Login incorrect` / `Too many authentication failures` / `Access denied` / `Invalid verification code` …，
+     或**同种提示再次出现**：密码提示再来 = 自动密码被拒；验证码提示再来 = 验证码被拒/种子过期）；
+   - `StopReason` —— 自动填充停止原因（可能先是窗口到期，后来又观察到 AuthRejected，两个都保留在日志里）。
+4. **没有保存密码就不发密码**：档案 `Password` 为 null 或空串时，仍识别“密码提示”（参与歧义判定、
+   记 `PasswordPromptSeen`，日志 `password prompt seen (…) but no password saved -> not injecting`），
+   但**不产生 `SendPassword`、不置 `PasswordSent`、不写空回车**；重复的密码提示也不当“被拒”；验证码照常自动填。
+   密码不 Trim：非空含空格的密码按原样发送。（`AutoFillInjector` 还有第二道保险：密码为空时忽略 SendPassword。）
+5. **硬窗口先于匹配，到期只停填充**：`AutoFillWindowSeconds = 60`（从本次连接开始算）。`Feed()` / `Tick()`
+   一进来先查窗口 → 到期 → `AutoFillAllowed=false`（`auto-fill window expired`）、取消等待中的注入任务；
+   **但不判成功也不判失败**：之后仍继续观察认证结果 —— 超时后收到的 `Permission denied` 仍记 `AuthRejected`
+   （即使历史 `everHealthy=true`，`DecideAfterExit` 也据此不再重连）；超时后看到 `Last login` 仍算确认登录。
+   到期后任何提示都不再发送（`CanAutoFill` 永远 false）。
+6. **进入会话后不再观察**：`SessionEntered` 之后不再把远端输出当认证信号 —— 远端命令（如读无权限文件）
+   打印的 `Permission denied` 不会改判 `AuthRejected`。
+7. **普通“双因素”说明不算拒绝**：删掉了“OtpSent 后出现 two-factor/2nd factor 字样就算被拒”的关键词规则；
+   重复的验证码**提示**才按被拒处理（结构性判断：整行像提示 + 命中验证码关键词 + 已 OtpSent）。
+8. **注入任务可取消、写前复查**：密码/验证码写入在后台任务里做（`Totp.NowFresh(..., ct)` 等时间窗可被取消）；
+   状态机一停（会话/被拒/超时/连接结束）→ `InjectionGate.Cancel()`；真正 `WriteInput` 前在锁内复查
+   `flow.CanAutoFill` + 取消标志（`TryWrite`）；`Feed`/`Tick` 与写入共用同一把锁。
+9. 退出后要不要重连由 `DecideAfterExit()` 判定（纯函数）：认证被拒 → 退出；从没登录过且连提示都没见到
    （多半节点连不上）且开了节点择优 → 换节点重试（≤3 次）；只有「确认进入过会话（本次或之前）」才按掉线
    重连；`autoReconnect` 关 / 到达 `maxReconnect` / exit 0 → 退出。
 
-**已知残余风险**（纯文本旁路代理的固有局限）：在 60 秒窗口内，如果某主机登录成功后既没有 `Last login`、
-提示符样式也认不出，且恰好又出现一条**以冒号结尾且命中关键词**的整行文本（例如一行刚好是 `password:`）
-—— 仍可能被当成提示。要彻底消除需用 ssh 协议级信号（如 `-v -E` 的 `Authenticated to …`），本轮未做
-（ProxyJump 的跳板子进程不继承 `-E`，会把 debug 打到终端）。
+**已知残余风险**（纯文本旁路代理的固有局限）：
+- 在 60 秒窗口内，如果某主机登录成功后既没有 `Last login`、提示符样式也认不出，且恰好又出现一条
+  **以冒号结尾且命中关键词、后面还静默了 ≥150ms** 的整行文本 → 仍可能被当成提示；
+- “认证成功/失败”的判断依据仍是终端输出文本（横幅/提示符/拒绝语）+ 时间窗口，不是 ssh 协议层信号；
+  要彻底消除需 `ssh -v -E` 的 `Authenticated to …`（本轮未做：ProxyJump 的跳板子进程不继承 `-E`，
+  debug 会漏到终端）；
+- `AnsiTextFilter` 只做“哪些字节是可见文字”的过滤，不模拟终端屏幕（不处理退格重绘、宽字符等）。
 
-日志里对应：`child exited code=… sessionEntered=… authRejected=… passwordSent=… otpSent=… everHealthy=… stop=…`、
-`session entered (…) -> auto-fill disabled`、`auto-fill stopped: auth rejected: …`、
-`auto-fill stopped: auto-fill window expired (60s)`、`otp inject cancelled / otp inject skipped: …`、
-`exit: authentication rejected (…) -> no auto-reconnect`。`wtop selftest` 的 [9]/[9b]/[10]–[13] 覆盖这些场景。
+日志里对应：`child exited code=… sessionEntered=… authRejected=… authRejectedReason=… passwordSent=… otpSent=… autoFillAllowed=… everHealthy=… stop=…`、
+`session entered (…) -> auto-fill disabled`、`auth rejected: … -> 不再自动重连`、
+`auth rejected (observed after auto-fill stopped: auto-fill window expired (60s)) : … -> 不再自动重连`、
+`auto-fill stopped: …`、`password prompt seen (…) but no password saved -> not injecting (user types it)`、
+`otp inject cancelled / otp inject skipped: …`、`exit: authentication rejected (…) -> no auto-reconnect`。
+`wtop selftest` 的 [9]/[9b]/[10]–[17] 覆盖这些场景（状态机、发送集成、控制序列、整块/分块一致）。
 
 ## 防断连
 
@@ -446,3 +463,12 @@ profile=sysu01 attempt #2 starting node=137.138.154.90
 | P1-3 120 秒过期检查在匹配之后；依赖横幅/提示符样式 | `AutoFillWindowSeconds=60` 的检查放到 `Feed()`/`Tick()` **最前面**（先于一切匹配）；另加“提示 = 冒号/问号结尾 + 命中关键词 + 后面静默 ≥150ms（`PromptSettleMs` + 定时器 `Tick`）”的判定，正文里的 `password: hunter2` 不触发；到窗口无条件停（不依赖横幅/提示符样式） |
 | P1-4 已停止自动填充，后台 OTP 任务仍会写 | 新增 `InjectionGate`：状态机停 / 连接结束 → `Cancel()`；`Totp.NowFresh` 接受 `CancellationToken`（等时间窗可打断）；真正写入前在锁内 `TryWrite` 复查 `CanAutoFill` + 取消标志；`Feed` 与写入同锁 |
 | 迁移中途失败（第一个成功、第二个失败）不续传 | `MigrateLegacyOnce`：逐文件复制、已存在跳过（不覆盖）；**全部成功才写标记**；中途失败抛异常且不写标记 → 下次只补缺的（自检：失败→未写标记→拿掉障碍→续传→写标记→不再重复） |
+
+### 第三轮复审修复（7b36e7a → 本次）
+
+| 复审项 | 修复 |
+|---|---|
+| P1 未保存密码时仍发空密码 | `LoginFlow` 记录 `_hasPassword = !string.IsNullOrEmpty(Password)`（不 Trim）。没存密码时仍识别“密码提示”（参与歧义判定 / 记 `PasswordPromptSeen`），但**不产生 SendPassword、不置 PasswordSent、不写回车**；重复密码提示不当被拒；验证码照常自动填。`AutoFillInjector` 再加第二道保险（密码空 → 忽略 SendPassword）。测试用 `AutoFillInjector` + 假写入器断言真实写出的字节/次数 |
+| P1 停止填充后不再观察认证结果 | 状态拆开：`AutoFillAllowed`（能否发）vs `StillObservingAuth`（还要不要看认证结果）。窗口到期只 `CloseAutoFill`；`Feed()` 之后照常检测 `AuthRejectedPhrases` 与 `SessionEntered`（超时后 Permission denied 仍记 AuthRejected；超时后 Last login 仍算确认登录）；`SessionEntered` 后 `StillObservingAuth=false`（远端 Permission denied 不再改判）。`StopReason` 保留首次停止原因，`AuthRejectedReason` 另记，日志 `auth rejected (observed after auto-fill stopped: …)` |
+| P2 提示后控制序列让候选失效 | 新增 `AnsiTextFilter`（流式、跨块状态机）：CSI（颜色/光标/清屏…）、OSC（标题，BEL/ST 结束）、DCS/PM/APC、两字节 ESC、字符集选择；不完整序列 `HasPending` → `Tick` 保守不确认；畸形序列丢弃后把字符按可见处理。`LoginFlow` 的整行缓冲与短语判断改用过滤后的可见文本。测试覆盖光标显示、颜色设置/重置、**每个字节切分点 + 块间 Tick**、不完整序列、控制序列后有正文、同块/分块 |
+| P2 普通双因素说明被当验证码被拒 | 删除 “OtpSent 后出现 2nd factor/two-factor/two factor 字样 → AuthRejected” 的关键词规则；重复验证码**提示**改由结构化分类判（整行像提示 + 命中验证码关键词 + 已 OtpSent）。普通说明（如 `Please set up two-factor authentication…`）不判拒绝；之后的 Last login 正常进入会话；真正重复提示 / `Invalid verification code` 仍拒绝。整块 vs 逐字节结果一致 |

@@ -675,6 +675,321 @@ internal static class SelfTest
             Check(dc2.Feed(bytes.AsSpan(10)), "中文提示词跨块：UTF-8 多字节被切断也能拼出来");
         }
 
+        Console.WriteLine("[14] 复审回归（HEAD 7b36e7a 的 4 条意见）—— 修复前这些应失败");
+        {
+            // ① 未保存密码时不得产生 SendPassword / PasswordSent
+            var noPwd = new Profile { Name = "np", Secret = "JBSWY3DPEHPK3PXP", Password = null };
+            var f = NewFlow(noPwd);
+            var a = f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
+            Check(a == LoginFlow.Step.None && !f.PasswordSent, "① Password=null 收到 Password: → 不产生 SendPassword、PasswordSent=false", $"step={a} pwdSent={f.PasswordSent}");
+            var f2 = NewFlow(new Profile { Name = "np2", Secret = "JBSWY3DPEHPK3PXP", Password = "" });
+            var a2 = f2.Feed(B("Password: "));
+            Check(a2 == LoginFlow.Step.None && !f2.PasswordSent, "① Password=\"\" 收到 Password: → 同上", $"step={a2} pwdSent={f2.PasswordSent}");
+            var f3 = NewFlow(noPwd);
+            var s1 = f3.Feed(B("user@host's password: "));
+            var s2 = f3.Feed(B("Your 2nd factor (pezhao): "));
+            Check(s1 == LoginFlow.Step.None && s2 == LoginFlow.Step.SendOtp && !f3.PasswordSent && f3.OtpSent, "① 未保存密码：密码提示后 CERN 验证码提示 → 只发验证码", $"s1={s1} s2={s2}");
+            var f4 = NewFlow(noPwd);
+            f4.Feed(B("Password: "));
+            var rep = f4.Feed(B("\r\nPassword: "));
+            Check(rep == LoginFlow.Step.None && !f4.AuthRejected, "① 未保存密码、密码提示重复 → 不因“自动密码重复”判 AuthRejected", $"step={rep} rej={f4.AuthRejected}");
+        }
+        {
+            // ② 窗口过期后仍要观察认证拒绝
+            var clock = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
+            var f = NewFlow(flowProfile, () => clock);
+            var a = f.Feed(B("Password: "));
+            clock = clock.AddSeconds(61);
+            var b = f.Feed(B("some text\r\n"));
+            var c = f.Feed(B("Permission denied, please try again.\r\n"));
+            Check(a == LoginFlow.Step.SendPassword, "② 场景：先发密码");
+            Check(b == LoginFlow.Step.Stop && f.StopReason is not null && f.StopReason!.Contains("expired"), "② 61s 后 → 窗口过期 Stop", $"b={b} reason={f.StopReason}");
+            Check(f.AuthRejected, "② 窗口过期后收到 Permission denied → 仍记录 AuthRejected", $"rej={f.AuthRejected} reason={f.StopReason}");
+            Check(Program.DecideAfterExit(255, true, 0, 0, sessionEntered: false, authRejected: f.AuthRejected, everHealthy: true, passwordSent: f.PasswordSent, otpSent: f.OtpSent, nodeOptimize: true) == Program.ExitDecision.Exit,
+                "② 历史 everHealthy=true + 本轮超时后认证拒绝 + 255 → 不重连");
+        }
+        {
+            // ③ 提示后带终端控制序列
+            var clock = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
+            var f = new LoginFlow(flowProfile, () => clock) { PromptSettleMs = 150 };
+            var a = f.Feed(Encoding.ASCII.GetBytes("Password: \x1b[?25h"));
+            clock = clock.AddMilliseconds(500);
+            var b = f.Tick();
+            Check(b == LoginFlow.Step.SendPassword && f.PasswordSent, "③ Password: 后带光标显示序列 \\x1b[?25h → Tick 后仍 SendPassword", $"a={a} b={b} pwd={f.PasswordSent}");
+        }
+        {
+            // ④ 普通 two-factor 说明不算验证码被拒
+            var f = NewFlow(flowProfile);
+            f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
+            f.Feed(B("Your 2nd factor (pezhao): "));
+            var a = f.Feed(B("Please set up two-factor authentication on your account\r\n"));
+            Check(a == LoginFlow.Step.None && !f.AuthRejected, "④ 发 OTP 后出现普通 two-factor 说明 → 不判 AuthRejected", $"step={a} rej={f.AuthRejected}");
+            var b = f.Feed(B("Last login: Thu Dec 18 10:00:00 2026 from 1.2.3.4\r\n[pezhao@host ~]$ "));
+            Check(b == LoginFlow.Step.Stop && f.SessionEntered, "④ 该说明后出现 Last login → 正常进入会话", $"b={b} sess={f.SessionEntered}");
+        }
+
+
+        Console.WriteLine("[15] 发送集成测试：状态机 + 闸门 + 假写入器（断言写出的字节/次数；生产默认 PromptSettleMs=150 + Tick）");
+        {
+            // ① Password=null：密码提示（等满静默确认）→ 零写入、无回车
+            var rig = new FlowRig(new Profile { Name = "n1", Secret = "JBSWY3DPEHPK3PXP", Password = null });
+            rig.Feed("(pezhao@lxplus.cern.ch) Password: ");
+            rig.AdvanceTick(500); rig.Finish();
+            Check(rig.WritesRaw.Count == 0 && !rig.Flow.PasswordSent && rig.Flow.PasswordPromptSeen,
+                "① Password=null + Password:（Tick 确认后）→ 零写入、无空回车；仍识别到密码提示", $"writes={rig.WritesRaw.Count} pwdSent={rig.Flow.PasswordSent} seen={rig.Flow.PasswordPromptSeen}");
+        }
+        {
+            var rig = new FlowRig(new Profile { Name = "n2", Secret = "JBSWY3DPEHPK3PXP", Password = "" });
+            rig.Feed("Password: ");
+            rig.AdvanceTick(500); rig.Finish();
+            Check(rig.WritesRaw.Count == 0 && !rig.Flow.PasswordSent, "① Password=\"\" + 密码提示 → 零写入（不写空回车）");
+        }
+        {
+            // ① 未保存密码：密码提示 → CERN 验证码提示 → 只写出验证码一次
+            var rig = new FlowRig(new Profile { Name = "n3", Secret = "JBSWY3DPEHPK3PXP", Password = null });
+            rig.Feed("(pezhao@lxplus.cern.ch) Password: ");
+            rig.AdvanceTick(500); rig.Finish();
+            Check(rig.WritesRaw.Count == 0 && rig.Flow.PasswordPromptSeen && !rig.Flow.PasswordSent, "① 未保存密码：密码提示后没有写任何东西");
+            rig.Feed("(pezhao@lxplus.cern.ch) Your 2nd factor (pezhao): ");
+            rig.AdvanceTick(500); rig.Finish();
+            Check(rig.Writes.Count == 1 && rig.Writes[0] == "246810\r" && rig.Flow.OtpSent && !rig.Flow.PasswordSent,
+                "① 未保存密码：随后 CERN 验证码提示 → 只写出验证码一次（6 位 + 回车）", string.Join("|", rig.Writes));
+        }
+        {
+            // ① 未保存密码 + 密码提示重复 → 无写入、不 AuthRejected
+            var rig = new FlowRig(new Profile { Name = "n4", Secret = "JBSWY3DPEHPK3PXP", Password = null });
+            rig.Feed("Password: "); rig.AdvanceTick(500); rig.Finish();
+            rig.Feed("\r\nPassword: "); rig.AdvanceTick(500); rig.Finish();
+            Check(rig.WritesRaw.Count == 0 && !rig.Flow.AuthRejected, "① 未保存密码 + 密码提示重复 → 零写入、不 AuthRejected", $"writes={rig.WritesRaw.Count} rej={rig.Flow.AuthRejected}");
+        }
+        {
+            // ① 已保存非空密码（含空格、末尾有空格）：原样发一次，不 Trim
+            var rig = new FlowRig(new Profile { Name = "s1", Secret = "JBSWY3DPEHPK3PXP", Password = "pw with space " });
+            rig.Feed("(pezhao@lxplus.cern.ch) Password: ");
+            rig.AdvanceTick(500); rig.Finish();
+            Check(rig.Writes.Count == 1 && rig.Writes[0] == "pw with space \r" && rig.Flow.PasswordSent,
+                "已保存密码：密码提示 → 写出一次密码原文（不 Trim，含空格）+ 回车", string.Join("|", rig.Writes));
+            rig.Feed("\r\n(pezhao@lxplus.cern.ch) Password: "); rig.AdvanceTick(500); rig.Finish();
+            Check(rig.WritesRaw.Count == 1 && rig.Flow.AuthRejected,
+                "已保存密码：密码提示重复 → 不写第二次，记 AuthRejected（自动密码被拒）", $"writes={rig.WritesRaw.Count} rej={rig.Flow.AuthRejected}");
+        }
+        {
+            // ① 歧义提示 → 零写入（不双填，也不发空回车）
+            var rig = new FlowRig(flowProfile);
+            rig.Feed("One-time password: ");
+            rig.AdvanceTick(500); rig.Finish();
+            Check(rig.WritesRaw.Count == 0 && !rig.Flow.PasswordSent && !rig.Flow.OtpSent,
+                "① 歧义 One-time password: → 零写入（密码/验证码都不发）", string.Join("|", rig.Writes));
+        }
+
+        Console.WriteLine("[15b] 发送集成测试：窗口到期之后（不再写 / 仍观察 / 取消等待中的任务 / 日志一致）");
+        {
+            var rig = new FlowRig(flowProfile);
+            rig.Feed("Password: "); rig.AdvanceTick(500); rig.Finish();   // 已写 1 次密码
+            rig.AdvanceTick(61000);                                        // 窗口到期（无新输出，Tick 触发）
+            rig.Feed("Your 2nd factor (pezhao): "); rig.AdvanceTick(500); rig.Finish();
+            Check(rig.WritesRaw.Count == 1 && !rig.Flow.OtpSent,
+                "② 窗口到期后出现验证码提示 → 不再发送验证码（总写入仍只有先前那次密码）", $"writes={rig.WritesRaw.Count} otpSent={rig.Flow.OtpSent}");
+        }
+        {
+            var rig = new FlowRig(flowProfile);
+            rig.Feed("Password: "); rig.AdvanceTick(500); rig.Finish();
+            rig.AdvanceTick(61000);
+            rig.Feed("Permission denied, please try again.\r\n"); rig.Finish();
+            Check(rig.Flow.AuthRejected && rig.Flow.AuthRejectedReason is not null && rig.Flow.AuthRejectedReason!.Contains("Permission denied"),
+                "② 窗口到期后 Permission denied → AuthRejected 仍被记录", $"rej={rig.Flow.AuthRejected} reason={rig.Flow.AuthRejectedReason}");
+            Check(rig.Flow.StopReason is not null && rig.Flow.StopReason!.Contains("expired") && !rig.Flow.SessionEntered && !rig.Flow.CanAutoFill,
+                "② 状态一致：StopReason 仍是窗口到期；未确认登录；不可再填充", $"stop={rig.Flow.StopReason}");
+            Check(rig.Logs.Any(l => l.Contains("observed after auto-fill stopped") && l.Contains("Permission denied") && l.Contains("expired")),
+                "② 日志表达这个过程：auth rejected (observed after auto-fill stopped: auto-fill window expired …): … Permission denied …", string.Join(" || ", rig.Logs));
+            Check(rig.WritesRaw.Count == 1, "② 到期+被拒后没有额外写入（总写入 1 次）");
+        }
+        {
+            // ② 窗口到期时 OTP 任务还在等（假 makeOtp 阻塞到取消）→ 取消 → 最终写入 0
+            Func<CancellationToken, string> slowOtp = ct =>
+            {
+                ct.WaitHandle.WaitOne(5000);
+                ct.ThrowIfCancellationRequested();
+                return "111111";
+            };
+            var rig = new FlowRig(flowProfile, slowOtp);
+            rig.Feed("Your 2nd factor (pezhao): "); rig.AdvanceTick(500);   // OTP 任务已启动、在等
+            rig.AdvanceTick(61000);                                          // 窗口到期 → Stop → gate.Cancel → 任务取消
+            var idle = rig.Finish();
+            Check(rig.WritesRaw.Count == 0 && idle && rig.Flow.OtpSent, "② 窗口到期时验证码任务仍在等待 → 被取消，最终写入 0 次", $"writes={rig.WritesRaw.Count} idle={idle}");
+            Check(rig.Logs.Any(l => l.Contains("otp inject cancelled")), "② 日志里有 otp inject cancelled（取消路径）", string.Join(" || ", rig.Logs));
+        }
+        {
+            // ② 首次连接就超时、没有任何成功证据 → 不能 SessionEntered / everHealthy（由调用方按 SessionEntered 判）
+            var clock = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
+            var f = NewFlow(flowProfile, () => clock);
+            clock = clock.AddSeconds(61);
+            var a = f.Feed(B("Welcome\r\n[machine] ")); // 认不出的提示符
+            Check(a == LoginFlow.Step.Stop && !f.SessionEntered && !f.AuthRejected, "② 首次连接超时且无成功证据 → 只停填充；SessionEntered=false、AuthRejected=false");
+            f.Feed(B("more output\r\n"));
+            Check(!f.SessionEntered && !f.AuthRejected, "② 超时之后普通输出也不会让 SessionEntered / AuthRejected 变 true");
+        }
+        {
+            // ② 已确认登录后，远端命令输出 Permission denied 不算 SSH 认证失败
+            var f = NewFlow(flowProfile);
+            f.Feed(B("Password: "));
+            f.Feed(B("Your 2nd factor (pezhao): "));
+            var c = f.Feed(B("Last login: x\r\n[user@host ~]$ "));
+            Check(c == LoginFlow.Step.Stop && f.SessionEntered, "② 先确认进入会话");
+            var d = f.Feed(B("cat /etc/shadow: Permission denied\r\n"));
+            Check(d == LoginFlow.Step.None && !f.AuthRejected, "② 已确认登录后，远端命令输出 Permission denied → 不改判为 SSH 认证失败", $"d={d} rej={f.AuthRejected}");
+        }
+
+        Console.WriteLine("[16] 复审回归：two-factor 说明 vs 重复提示 vs 明文拒绝（整块 / 分块一致）");
+        {
+            var f = NewFlow(flowProfile);
+            f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
+            f.Feed(B("Your 2nd factor (pezhao): "));
+            Check(f.OtpSent, "④ 前情：OTP 已发送");
+            var a = f.Feed(B("Please set up two-factor authentication on your account\r\n"));
+            Check(a == LoginFlow.Step.None && !f.AuthRejected, "④ 发 OTP 后出现普通 two-factor 说明 → 不 AuthRejected", $"a={a} rej={f.AuthRejected}");
+            var b = f.Feed(B("Last login: x\r\n[pezhao@host ~]$ "));
+            Check(b == LoginFlow.Step.Stop && f.SessionEntered, "④ 该说明后出现 Last login → 正常 SessionEntered", $"b={b} sess={f.SessionEntered}");
+        }
+        {
+            var f = NewFlow(flowProfile);
+            f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
+            f.Feed(B("Your 2nd factor (pezhao): "));
+            var c = f.Feed(B("Your 2nd factor (pezhao): "));
+            Check(c == LoginFlow.Step.Stop && f.AuthRejected, "④ 发 OTP 后真正的 CERN 验证码提示再次出现 → 按重复提示判 AuthRejected");
+        }
+        {
+            var f = NewFlow(flowProfile);
+            f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
+            f.Feed(B("Your 2nd factor (pezhao): "));
+            var c = f.Feed(B("Invalid verification code\r\n"));
+            Check(c == LoginFlow.Step.Stop && f.AuthRejected && f.AuthRejectedReason is not null && f.AuthRejectedReason!.Contains("Invalid verification code"),
+                "④ 发 OTP 后 Invalid verification code → AuthRejected", $"c={c} why={f.AuthRejectedReason}");
+        }
+        {
+            // 同一段尾随输入：整块 vs 逐字节 → 最终状态一致
+            (bool rej, bool sess, string? why) Trailing(string text, bool byteByByte)
+            {
+                var f = NewFlow(flowProfile);
+                f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
+                f.Feed(B("(pezhao@lxplus.cern.ch) Your 2nd factor (pezhao): "));
+                var bytes = B(text);
+                if (byteByByte) { for (int i = 0; i < bytes.Length; i++) f.Feed(bytes[i..(i + 1)]); }
+                else f.Feed(bytes);
+                return (f.AuthRejected, f.SessionEntered, f.AuthRejectedReason);
+            }
+            var cases = new[]
+            {
+                "Please set up two-factor authentication on your account\r\nLast login: x\r\n[user@host ~]$ ",
+                "Please set up two-factor authentication on your account\r\nYour 2nd factor (pezhao): ",
+                "Invalid verification code\r\n",
+            };
+            var mism = new List<string>();
+            foreach (var t in cases)
+            {
+                var whole = Trailing(t, false);
+                var byByte = Trailing(t, true);
+                if (!whole.Equals(byByte)) mism.Add(t.Replace("\r", "\\r").Replace("\n", "\\n"));
+                Check(whole.rej == byByte.rej && whole.sess == byByte.sess && whole.why == byByte.why,
+                    $"④ 整块 vs 逐字节一致：{t.Replace("\r", "\\r").Replace("\n", "\\n")[..Math.Min(36, t.Length)]}… → rej={whole.rej} sess={whole.sess}", $"{whole} vs {byByte}");
+            }
+            Check(mism.Count == 0, "④ 三条尾随输入的整块/分块结果完全一致", string.Join(" ; ", mism));
+        }
+
+        Console.WriteLine("[17] 复审回归：终端控制序列（默认 PromptSettleMs=150 + Tick；跨块；不完整序列保守）");
+        {
+            // 过滤器的直接单测
+            Check(new AnsiTextFilter().Feed("A\x1b[31mB\x1b[0mC") == "ABC", "AnsiTextFilter：颜色设置/重置被过滤，可见文本不变");
+            Check(new AnsiTextFilter().Feed("A\x1b]0;title\x07" + "B") == "AB", "AnsiTextFilter：OSC 窗口标题（BEL 结束）被过滤");
+            Check(new AnsiTextFilter().Feed("A\x1b(B" + "B") == "AB", "AnsiTextFilter：字符集选择 ESC ( B 被过滤");
+            var flt = new AnsiTextFilter();
+            var v1 = flt.Feed("A\x1b[3");
+            var v2 = flt.Feed("1mB");
+            Check(v1 == "A" && v2 == "B" && !flt.HasPending, "AnsiTextFilter：CSI 跨块（\\x1b[3 | 1m）拼起来才过滤 → 不出垃圾可见字符");
+            Check(new AnsiTextFilter().Feed("A\x1b[?25hB") == "AB", "AnsiTextFilter：光标显示 \\x1b[?25h 被过滤");
+        }
+        {
+            // ③ 提示后带光标显示序列（复核者给的例子）
+            var rig = new FlowRig(flowProfile);
+            rig.Feed("Password: \x1b[?25h");
+            rig.AdvanceTick(500); rig.Finish();
+            Check(rig.Writes.Count == 1 && rig.Writes[0] == "pw-test\r", "③ Password: + 光标显示控制序列 → Tick 后仍写出密码一次", string.Join("|", rig.Writes));
+        }
+        {
+            // ③ 提示前后带颜色设置和重置
+            var rig = new FlowRig(flowProfile);
+            rig.Feed("\x1b[1;31mPassword:\x1b[0m ");
+            rig.AdvanceTick(500); rig.Finish();
+            Check(rig.Writes.Count == 1 && rig.Writes[0] == "pw-test\r", "③ 提示前后带颜色设置/重置 → 正常写出密码一次", string.Join("|", rig.Writes));
+        }
+        {
+            // ③ 控制序列后出现真实正文 → 不算提示（保留 Password: hunter2 的保护）
+            var rig = new FlowRig(flowProfile);
+            rig.Feed("Password: \x1b[?25h hunter2\r\n");
+            rig.AdvanceTick(500); rig.Finish();
+            Check(rig.WritesRaw.Count == 0 && !rig.Flow.PasswordSent, "③ 控制序列后还有真实正文（Password: … hunter2）→ 不当作提示、不写密码", $"writes={rig.WritesRaw.Count}");
+        }
+        {
+            // ③ 不完整控制序列：先不确认（保守），补齐后正常触发
+            var rig = new FlowRig(flowProfile);
+            rig.Feed("Password: \x1b[?25");
+            rig.AdvanceTick(500); rig.Finish();
+            Check(rig.WritesRaw.Count == 0 && !rig.Flow.PasswordSent, "③ 不完整控制序列（\\x1b[?25 未收完）→ 保守：不确认提示、不写密码", $"writes={rig.WritesRaw.Count}");
+            rig.Feed("h"); // 补齐 CSI 终止字节
+            rig.AdvanceTick(500); rig.Finish();
+            Check(rig.Writes.Count == 1 && rig.Writes[0] == "pw-test\r", "③ 序列补齐后（同一候选）→ 正常写出密码一次", string.Join("|", rig.Writes));
+        }
+        {
+            // ③ 控制序列在不同字节位置被切分：逐切分点喂（中间穿插 Tick）→ 结果与整块一致（写且只写一次）
+            var variants = new[]
+            {
+                "Password: \x1b[?25h",
+                "\x1b[?25l\x1b[1;32mPassword: \x1b[0m\x1b[?25h",
+                "Pass\x1b[1mword\x1b[0m: ",
+            };
+            var bad = new List<string>();
+            foreach (var text in variants)
+            {
+                var bytes = B(text);
+                for (int i = 1; i < bytes.Length; i++)
+                {
+                    var rig = new FlowRig(flowProfile);
+                    rig.Feed(bytes[..i]);
+                    rig.AdvanceTick(200);       // 块间发生 Tick：不该因此误判/漏判
+                    rig.Feed(bytes[i..]);
+                    rig.AdvanceTick(500);
+                    rig.Finish();
+                    if (!(rig.Writes.Count == 1 && rig.Writes[0] == "pw-test\r")) bad.Add($"{text.Replace("\x1b", "ESC")}@{i} -> writes={rig.Writes.Count}");
+                }
+            }
+            Check(bad.Count == 0, "③ 三种带控制序列的提示在全部字节切分点（块间穿插 Tick）结果都一致：恰好写出密码一次", bad.Count > 0 ? string.Join(" ; ", bad.Take(6)) : null);
+        }
+        {
+            // ③ 可见文本等价：无控制序列 vs 各种控制序列/切分 → 写出完全相同的字节
+            var rigPlain = new FlowRig(flowProfile);
+            rigPlain.Feed("Password: "); rigPlain.AdvanceTick(500); rigPlain.Finish();
+            var baseline = string.Join("|", rigPlain.Writes);
+            Check(baseline == "pw-test\r", "③ 基线（无控制序列）写出 pw-test\\r");
+            var bad = new List<string>();
+            foreach (var text in new[] { "\x1b[?25hPassword: \x1b[0m", "Password:\x1b[0m ", "\x1b[2K\x1b[1mPassword: " })
+            {
+                var rig = new FlowRig(flowProfile);
+                rig.Feed(text); rig.AdvanceTick(500); rig.Finish();
+                if (string.Join("|", rig.Writes) != baseline) bad.Add(text.Replace("\x1b", "ESC"));
+            }
+            Check(bad.Count == 0, "③ 可见文本等价的几种控制序列写法 → 写出与基线一致的字节", string.Join(" ; ", bad));
+        }
+        {
+            // ③ 同块 vs 不同块：提示与控制序列分两块到达 → 与整块一致
+            var rigWhole = new FlowRig(flowProfile);
+            rigWhole.Feed("\x1b[?25lPassword: \x1b[?25h"); rigWhole.AdvanceTick(500); rigWhole.Finish();
+            var rigSplit = new FlowRig(flowProfile);
+            rigSplit.Feed("\x1b[?25lPassword: "); rigSplit.AdvanceTick(200); rigSplit.Tick();
+            rigSplit.Feed("\x1b[?25h"); rigSplit.AdvanceTick(500); rigSplit.Finish();
+            Check(rigWhole.Writes.Count == 1 && string.Join("|", rigWhole.Writes) == string.Join("|", rigSplit.Writes),
+                "③ 提示与控制序列同块 / 分两块（块间 Tick）→ 写出相同字节", $"whole={string.Join("|", rigWhole.Writes)} split={string.Join("|", rigSplit.Writes)}");
+        }
+
         Console.WriteLine();
         if (failed == 0)
         {
@@ -686,4 +1001,32 @@ internal static class SelfTest
         foreach (var f in failures) Console.WriteLine("  - " + f);
         return 1;
     }
+}
+
+/// <summary>自检用夹具：可控时钟 + 生产默认 PromptSettleMs(150) 的 LoginFlow + AutoFillInjector + 假写入器。</summary>
+internal sealed class FlowRig
+{
+    public readonly LoginFlow Flow;
+    public readonly AutoFillInjector Injector;
+    public DateTime Clock;
+    public readonly List<string> Logs = new();
+    public readonly List<byte[]> WritesRaw = new();
+
+    public FlowRig(Profile profile, Func<CancellationToken, string>? makeOtp = null)
+    {
+        Clock = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
+        Flow = new LoginFlow(profile, () => Clock);
+        Injector = new AutoFillInjector(Flow, profile.Password, makeOtp ?? (_ => "246810"), Log.Mask(profile.Secret),
+            write: b => WritesRaw.Add(b),
+            info: m => Logs.Add("I " + m), warn: m => Logs.Add("W " + m), error: m => Logs.Add("E " + m));
+    }
+
+    public List<string> Writes => WritesRaw.Select(b => Encoding.UTF8.GetString(b)).ToList();
+
+    public void Feed(string s) => Injector.Feed(Encoding.UTF8.GetBytes(s));
+    public void Feed(byte[] b) => Injector.Feed(b);
+    public void Tick() => Injector.Tick();
+    public void Advance(double ms) => Clock = Clock.AddMilliseconds(ms);
+    public void AdvanceTick(double ms) { Advance(ms); Injector.Tick(); }
+    public bool Finish() => Injector.WaitIdle();
 }
