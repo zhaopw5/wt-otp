@@ -114,6 +114,44 @@ Check (@(Get-ChildItem $t3 -Recurse -Force -Filter '*.old-*' -ErrorAction Silent
 & (Join-Path $t3 'wtop.exe') selftest *> $null
 Check ($LASTEXITCODE -eq 0) 'T3 回滚后的原版本仍能正常启动（selftest 通过）' "exit=$LASTEXITCODE"
 
+# ---------------------------------------------------------------- T4
+Write-Host '[T4] 回滚恢复失败 → 保留恢复备份、不写 rolled back；可从保留的备份恢复原版本' -ForegroundColor Cyan
+$t4 = New-FakeTarget 'app-t4'
+$before4 = Get-TreeHashes $t4
+$fs4 = [IO.File]::Open((Join-Path $t4 'wtop.dll'), 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+$out4 = ''
+$failed4 = $false
+$of4 = Join-Path $sandbox 't4-out.txt'
+try {
+    & $deploy -Target $t4 -NoShortcut -TestFailAfterRename 'wtop.dll' -TestFailRollback *>&1 | Tee-Object -FilePath $of4 | Out-Null
+    if ($LASTEXITCODE -ne 0) { $failed4 = $true }
+} catch { $failed4 = $true } finally { $fs4.Close() }
+if (Test-Path -LiteralPath $of4) { $out4 = Get-Content -LiteralPath $of4 -Raw }
+Check $failed4 'T4 部署失败（如预期）'
+$prev4 = @(Get-ChildItem $t4 -Force -Directory -Filter '.deploy-prev-*' -ErrorAction SilentlyContinue)
+Check ($prev4.Count -eq 1) 'T4 回滚恢复失败 → .deploy-prev-* 恢复备份被保留（没有删）' ("count=$($prev4.Count)")
+Check ($prev4.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $prev4[0].FullName 'wtop.dll'))) 'T4 保留的备份里有旧 wtop.dll 副本'
+Check (@(Get-ChildItem $t4 -Recurse -Force -Filter '*.old-*' -ErrorAction SilentlyContinue).Count -gt 0) 'T4 改名前的 *.old-* 旧文件也保留着（现场没被清掉）'
+$log4 = Get-Content -LiteralPath (Join-Path $t4 'data\logs\deploy.log') -Tail 2 -ErrorAction SilentlyContinue | Out-String
+Check ($log4 -match 'rollback INCOMPLETE') 'T4 deploy.log 记 rollback INCOMPLETE（不是 rolled back）' $log4.Trim()
+Check ($log4 -notmatch 'FAILED \(rolled back\)') 'T4 deploy.log 没有“已回滚”的误记'
+Check ($out4 -match '回滚不完整' -and $out4 -match '恢复备份已保留') 'T4 输出明确说“回滚不完整 / 恢复备份已保留”'
+if ($prev4.Count -eq 1) {
+    Copy-Item -Path (Join-Path $prev4[0].FullName '*') -Destination $t4 -Recurse -Force
+    $restored4 = Get-TreeHashes $t4
+    $diff4 = @($before4.Keys | Where-Object { -not $restored4.ContainsKey($_) -or $restored4[$_] -ne $before4[$_] })
+    Check ($diff4.Count -eq 0) 'T4 从保留的备份手工拷回 → 程序文件恢复为部署前哈希' ("changed=" + ($diff4 -join ','))
+    & (Join-Path $t4 'wtop.exe') selftest *> $null
+    Check ($LASTEXITCODE -eq 0) 'T4 从保留的备份恢复后原版本 wtop.exe 可正常启动（selftest 通过）' "exit=$LASTEXITCODE"
+}
+# T4b：上次回滚不完整留下 .deploy-prev-* 时，下一次部署应拒绝开始（避免清掉恢复现场）
+if ($prev4.Count -eq 1) {
+    $out4b = ''
+    $refused4b = $false
+    try { $out4b = & $deploy -Target $t4 -NoShortcut *>&1 | Out-String; if ($LASTEXITCODE -ne 0) { $refused4b = $true } } catch { $refused4b = $true; $out4b = $_.Exception.Message }
+    Check ($refused4b -and $out4b -match '恢复备份') 'T4b 存在未清理的恢复备份时，下一次部署拒绝开始并提示（不清现场）'
+}
+
 # ---------------------------------------------------------------- 清理
 Remove-Item $sandbox -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ''

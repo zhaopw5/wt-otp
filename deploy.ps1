@@ -22,13 +22,21 @@ param(
     # 以下三个只给自动化测试用（见 tests\deploy-regression.ps1）；正常运行不传：
     [switch]$NoShortcut,               # 不刷新桌面快捷方式（测试用临时 Target 时避免改到用户桌面）
     [scriptblock]$AfterSnapshotHook,   # 快照之后、复制之前执行（模拟“部署期间用户保存了档案”）
-    [string]$TestFailAfterRename = ''  # 把指定名字的旧文件改名后，模拟“复制新文件失败”（验证回滚）
+    [string]$TestFailAfterRename = '', # 把指定名字的旧文件改名后，模拟“复制新文件失败”（验证回滚）
+    [switch]$TestFailRollback          # 模拟“回滚恢复失败”（验证：不删恢复备份、不写 rolled back）
 )
 
 $ErrorActionPreference = 'Stop'
 $projectDir = $PSScriptRoot
 $distDir = Join-Path $projectDir 'dist'
 $dataDir = Join-Path $Target 'data'   # 数据目录跟程序走（app\data）：CLI/管理器/插件宿主都读写这里
+
+# 如果存在上次“回滚不完整”留下的恢复备份（.deploy-prev-*）→ 先停下（连编译都不必做）：
+# 那里是还没恢复的旧文件，继续部署会清掉 *.old-* 等现场。请人工恢复并删除该目录后再部署。
+$stalePrev = @(Get-ChildItem $Target -Force -Directory -Filter '.deploy-prev-*' -ErrorAction SilentlyContinue)
+if ($stalePrev.Count -gt 0) {
+    throw "发现未清理的恢复备份（上次回滚不完整？）：$($stalePrev.FullName -join ', ') —— 其中是部署前的旧文件；请人工恢复并删除该目录后再部署"
+}
 
 Write-Host "==> 编译命令行工具 ($Configuration)" -ForegroundColor Cyan
 Push-Location $projectDir
@@ -111,9 +119,13 @@ function Test-LockedError([System.Management.Automation.ErrorRecord]$ErrRecord) 
 }
 
 function Restore-PreviousVersion {
+    # 返回“没能恢复”的目标文件列表（空 = 回滚完整成功）。
+    # 某个文件恢复失败时不能假装回滚成功：调用方据此保留 .deploy-prev-* 恢复备份、不写 “rolled back”。
+    $failed = New-Object System.Collections.Generic.List[string]
     for ($i = $replaced.Count - 1; $i -ge 0; $i--) {
         $r = $replaced[$i]
         try {
+            if ($TestFailRollback) { throw [System.IO.IOException]::new("simulated rollback failure (test hook): $($r.Dst)") }
             if ($r.OldPath -and (Test-Path -LiteralPath $r.OldPath)) {
                 if (Test-Path -LiteralPath $r.Dst) { Remove-Item -LiteralPath $r.Dst -Force -ErrorAction SilentlyContinue }
                 Move-Item -LiteralPath $r.OldPath -Destination $r.Dst -Force
@@ -123,10 +135,12 @@ function Restore-PreviousVersion {
                 Remove-Item -LiteralPath $r.Dst -Force -ErrorAction SilentlyContinue
             }
         } catch {
+            $failed.Add($r.Dst)
             Write-Host "  [rollback] 恢复失败 $($r.Dst): $($_.Exception.Message)" -ForegroundColor Red
         }
     }
     $replaced.Clear()
+    return $failed
 }
 
 function Install-DeployFile([string]$Src, [string]$Dst) {
@@ -160,13 +174,11 @@ function Install-DeployFile([string]$Src, [string]$Dst) {
     Copy-Item -LiteralPath $Src -Destination $Dst -Force -ErrorAction Stop
 }
 
+$keepBackup = $false
 try {
-    # 清掉上一次热部署遗留的 *.old-* 与失败残留的 .deploy-prev-*（现在没被占用能删就删；删不掉的忽略）
+    # 清掉上一次热部署遗留的 *.old-*（现在没被占用能删就删；删不掉的忽略）
     Get-ChildItem $Target -Recurse -Force -Filter '*.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
         try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch { }
-    }
-    Get-ChildItem $Target -Force -Directory -Filter '.deploy-prev-*' -ErrorAction SilentlyContinue | ForEach-Object {
-        try { Remove-Item $_.FullName -Recurse -Force -ErrorAction Stop } catch { }
     }
 
     Get-ChildItem $distDir -Force | Where-Object { $_.Name -ne 'data' } | ForEach-Object {
@@ -186,17 +198,27 @@ try {
     }
 }
 catch {
-    Write-Host "==> 部署失败，正在回滚到部署前版本：$($_.Exception.Message)" -ForegroundColor Red
-    Restore-PreviousVersion
-    try {
-        $logDir = Join-Path $Target 'data\logs'
-        New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-        Add-Content -Path (Join-Path $logDir 'deploy.log') -Encoding UTF8 -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') [ERROR] deploy FAILED (rolled back): $($_.Exception.Message)"
-    } catch { }
+    $deployError = $_.Exception.Message
+    Write-Host "==> 部署失败，正在回滚到部署前版本：$deployError" -ForegroundColor Red
+    $rollbackFailures = @(Restore-PreviousVersion)
+    $logDir = Join-Path $Target 'data\logs'
+    try { New-Item -ItemType Directory -Path $logDir -Force | Out-Null } catch { }
+    if ($rollbackFailures.Count -eq 0) {
+        Write-Host "==> 回滚完成：已恢复部署前版本（临时备份已删除）。" -ForegroundColor Yellow
+        try { Add-Content -Path (Join-Path $logDir 'deploy.log') -Encoding UTF8 -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') [ERROR] deploy FAILED (rolled back): $deployError" } catch { }
+    } else {
+        # 回滚不完整：绝不能删恢复备份，也不能写“已回滚”。
+        $keepBackup = $true
+        $failList = $rollbackFailures -join ', '
+        Write-Host "==> 回滚不完整：$($rollbackFailures.Count) 个文件没能恢复 → $failList" -ForegroundColor Red
+        Write-Host "    恢复备份已保留（未删除）：$deployBackup" -ForegroundColor Red
+        Write-Host "    说明：*.old-* 是改名前的旧文件；.deploy-prev-* 里是替换前的旧文件副本。恢复后请手动删除 .deploy-prev-* 再部署。" -ForegroundColor Yellow
+        try { Add-Content -Path (Join-Path $logDir 'deploy.log') -Encoding UTF8 -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') [ERROR] deploy FAILED (rollback INCOMPLETE; backup kept at $deployBackup; failed=[$failList]): $deployError" } catch { }
+    }
     throw
 }
 finally {
-    if (Test-Path -LiteralPath $deployBackup) { Remove-Item -LiteralPath $deployBackup -Recurse -Force -ErrorAction SilentlyContinue }
+    if (-not $keepBackup -and (Test-Path -LiteralPath $deployBackup)) { Remove-Item -LiteralPath $deployBackup -Recurse -Force -ErrorAction SilentlyContinue }
 }
 if ($hotRenamed.Count -gt 0) {
     Write-Host ("==> 热部署：以下被占用的文件已改名 *.old-* 再放入新版（正在跑的旧进程不受影响；新开的进程用新版）: " + ($hotRenamed -join ', ')) -ForegroundColor Yellow

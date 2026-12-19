@@ -1106,6 +1106,47 @@ internal static class SelfTest
             }
         }
 
+
+        Console.WriteLine("[19] 复审（4b8d8a3）：长输出（>2048 字符）下识别结果不随输入分块方式改变");
+        {
+            (bool sess, bool rej) LongRun(string text, int chunkSize)
+            {
+                var f = NewFlow(flowProfile);
+                var bytes = B(text);
+                if (chunkSize <= 0) { f.Feed(bytes); }
+                else
+                {
+                    for (int i = 0; i < bytes.Length; i += chunkSize)
+                        f.Feed(bytes[i..Math.Min(i + chunkSize, bytes.Length)]);
+                }
+                return (f.SessionEntered, f.AuthRejected);
+            }
+            var pad = new string('A', 2500);
+            var pad2 = new string('B', 3000);
+            var cases = new (string name, string text, bool sess, bool rej)[]
+            {
+                ("Last login + 2500 填充", "Last login: x\r\n" + pad, true, false),
+                ("Permission denied + 2500 + Last login", "Permission denied\r\n" + pad + "Last login: x\r\n", false, true),
+                ("Last login + 2500 + Permission denied", "Last login: x\r\n" + pad + "Permission denied\r\n", true, false),
+                ("3000 填充 + 提示符", pad2 + "\r\n[user@host ~]$ ", true, false),
+                ("Permission denied + 3000 + 提示符", "Permission denied\r\n" + pad2 + "\r\n[user@host ~]$ ", false, true),
+                ("2500 填充 + Password: 提示后跟 Last login", pad + "\r\nPassword: \r\nLast login: x\r\n", true, false),
+            };
+            foreach (var c in cases)
+            {
+                var whole = LongRun(c.text, 0);
+                Check(whole.sess == c.sess && whole.rej == c.rej,
+                    $"长输出整段：{c.name} → 期望 sess={c.sess} rej={c.rej}", $"got sess={whole.sess} rej={whole.rej}");
+                var bad = new List<string>();
+                foreach (var cs in new[] { 1, 7, 100, 1000, 2048, 2049 })
+                {
+                    var got = LongRun(c.text, cs);
+                    if (got.sess != whole.sess || got.rej != whole.rej) bad.Add($"chunk={cs}:{got.sess}/{got.rej}");
+                }
+                Check(bad.Count == 0, $"长输出分块一致：{c.name}（chunk=1/7/100/1000/2048/2049 与整段同结果）", string.Join(" ; ", bad));
+            }
+        }
+
         Console.WriteLine();
         if (failed == 0)
         {

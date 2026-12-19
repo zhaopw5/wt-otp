@@ -195,7 +195,13 @@ dotnet run --project .\wtop.csproj -- selftest
 备份拷回）→ 原版本仍可启动；成功后删备份。**部署只动程序文件，绝不再自动回滚档案**：热部署期间用户在管理器里
 保存/新增的档案会被保留，部署结尾只报告 `部署期间档案有变化（已保留新内容，未回滚）` 且 `deploy.log` 记
 `untouched=False`（快照只是留作人工备查）。回归：`tests\deploy-regression.ps1`（临时 Target、`-NoShortcut`、
-测试钩子 `-AfterSnapshotHook` / `-TestFailAfterRename`，全程假档案内容，不碰真实 `app\data`/桌面快捷方式）。
+测试钩子 `-AfterSnapshotHook` / `-TestFailAfterRename` / `-TestFailRollback`，全程假档案内容，不碰真实 `app\data`/桌面快捷方式）。
+
+**回滚失败时（第五轮复审 P1）**：`Restore-PreviousVersion` 会把没恢复成功的文件列出来 → 只要有一个失败：
+**不删 `.deploy-prev-*` 恢复备份**、**不写 “rolled back”**；`deploy.log` 记 `deploy FAILED (rollback INCOMPLETE; backup kept at …; failed=[…])`，
+屏幕上明确说「回滚不完整 / 恢复备份已保留」并给出备份路径（`*.old-*` 是改名前的旧文件；`.deploy-prev-*` 是替换前的旧文件副本）。
+下次部署若发现残留 `.deploy-prev-*`（上次回滚不完整）→ **拒绝开始**并提示先人工恢复/清理（避免把恢复现场清掉）。
+只有回滚完整成功（或部署成功）才删除 `.deploy-prev-*`。回归 `T4`/`T4b`（共 30 项）。
 
 ## 目录约定
 
@@ -357,6 +363,11 @@ wtop --lang zh list      # 只影响本次调用
     `Permission denied` 时，比较两者在可见文本里最早出现的位置 —— 谁在前谁生效（不再“先查拒绝再看成功”）。
     所以 `Last login … + Permission denied + 提示符` 整块到达与任意切分结果一致；反过来 `Permission denied`
     在前仍然判认证拒绝。
+12. **长输出（>2048 字符）不改变识别结果**（第五轮复审 P2）：`_textTail` 不再“append 后立刻截到 2048”
+    （那会让整段喂时早先的 `Last login` / `Permission denied` 被先截掉 → 与分块喂结论不同）。
+    现在先整段累积 → 立刻做事件判定 → 本轮没判出事件才 `TrimTextTailForScan()` 裁到
+    `max(最长短语-1, 4096)` 字符（裁掉的是已确认不含可判定事件的旧前缀，保留跨块拼短语的尾巴 + 最后一行）。
+    自检 `[19]`：2500/3000 字符填充的 6 种组合，整段与 chunk=1/7/100/1000/2048/2049 结果全部一致。
 
 **已知残余风险**（纯文本旁路代理的固有局限）：
 - 在 60 秒窗口内，如果某主机登录成功后既没有 `Last login`、提示符样式也认不出，且恰好又出现一条
@@ -504,3 +515,10 @@ profile=sysu01 attempt #2 starting node=137.138.154.90
 | P1 改名后二次复制失败旧文件没恢复 | `deploy.ps1` 重写热替换：只把共享冲突(0x80070020/0x80070021)当可热替换；替换前备份旧文件到 `.deploy-prev-<stamp>\`；任何一步失败 → 逆序整批回滚（新文件删 / `.old-*` 改名回 / 备份拷回）；成功后删备份；失败写 `deploy.log [ERROR] deploy FAILED (rolled back)`。测试 T2：锁住 `wtop.dll` → 走改名 → `-TestFailAfterRename wtop.dll` 触发失败 → 回滚后全部文件哈希与部署前一致、无 `.old-*`/`.deploy-prev-*` 残留、`wtop.exe selftest` 通过（原版本可启动）；T3：非占用失败（`wtop.pdb` 共享冲突不可读）→ 不热改名、整批回滚 |
 | P1 超时后漏掉“重复认证提示” | `Feed()` 在窗口到期后仍做提示分类（`ProcessText`/`Tick` 只要求 `StillObservingAuth`，不再要求 `AutoFillAllowed`）；`ClassifyLine` 在 `AutoFillAllowed=false` 时**只认“重复索取已发过的凭据 → AuthRejected”**，绝不发送；未保存密码/手输场景不误判；到期后首次出现的提示不发送不判拒。`InjectionGate.Cancel()` 只关发送权限（`TryWrite` 复查），不再拦 `Tick` 的观察。测试：超时后重复 `Password:` / 重复 `Your 2nd factor` → `AuthRejected`（无 `Permission denied`）；`everHealthy=true` + 超时后重复提示 + 255 → `DecideAfterExit=Exit`；settle=150+Tick 生产路径同样覆盖 |
 | P2 同块“成功信息 + 登录后权限错误”误判 | `Feed()` 改为**按事件在可见文本中的先后**判定：分别找“最早拒绝短语”和“最早进入会话证据”（`Last login` 横幅 / shell 提示符行起点），谁在前谁生效；不再“先查拒绝再看成功”。测试：`Last login… + Permission denied + 提示符` 同块 → SessionEntered 不拒绝，且**整块与全部 65 个字节切分点结果一致**；反向（Permission denied 在前）→ 仍判 AuthRejected，同样全部切分一致 |
+
+### 第五轮复审修复（4b8d8a3 → 本次）
+
+| 复审项 | 修复 |
+|---|---|
+| P1 部署回滚失败后仍删恢复备份、并误记“已回滚” | `Restore-PreviousVersion` 返回未恢复文件列表（`$TestFailRollback` 可模拟恢复失败）；有失败时：**不删 `.deploy-prev-*`**（`$keepBackup=$true` → finally 不清理）、**不写 `rolled back`**，`deploy.log` 记 `deploy FAILED (rollback INCOMPLETE; backup kept at …; failed=[…])`，屏幕提示「回滚不完整 / 恢复备份已保留」+ 备份路径；`*.old-*` 旧文件也保留。新增启动前守卫：发现残留 `.deploy-prev-*` → 拒绝开始并提示（别清掉恢复现场）。测试 T4：`-TestFailAfterRename wtop.dll -TestFailRollback` → 备份在、旧 `.old-*` 在、日志 `rollback INCOMPLETE` 且无 `FAILED (rolled back)`；从保留备份手工拷回 → 哈希恢复、`wtop.exe selftest` 通过；T4b：有残留 `.deploy-prev-*` 时下一次部署被拒 |
+| P2 登录输出 >2048 字符时识别结果随分块方式变化 | `LoginFlow.Feed` 不再 append 后立刻截到 2048：先整段累积 → 立刻做事件判定 → **本轮没判出事件才** `TrimTextTailForScan()` 裁到 `max(最长短语-1, 4096)`（裁的是已确认不含可判定事件的旧前缀；跨块拼短语的尾巴 & 最后一行保留）。测试 `[19]`：6 种长输出（2500/3000 填充）整段 vs chunk=1/7/100/1000/2048/2049 → 结果全部一致；修复前 8 项失败（整段 `Last login + 2500` 丢失成功证据等） |

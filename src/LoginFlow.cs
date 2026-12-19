@@ -131,11 +131,11 @@ internal sealed class LoginFlow
         _lastDataAt = _now();
         var text = Decode(data);
         var visible = _ansi.Feed(text);
-        if (visible.Length > 0)
-        {
-            _textTail += visible;
-            if (_textTail.Length > 2048) _textTail = _textTail[^2048..];
-        }
+        // 先把这轮可见文本整段并进 _textTail，再做事件判定；判定完没有事件才裁（见 TrimTextTailForScan）。
+        // 以前这里是 append 后立刻截到 2048：整段输出 >2048 时，早先的 “Last login”/“Permission denied”
+        // 会先被截掉 → 整段喂与分块喂得到不同结论（结果依赖输入分块）。现在「先扫后裁」：
+        // 事件一出现（无论在第几个块）当场就判；裁掉的只是「已确认不含可判定事件」的旧前缀。
+        if (visible.Length > 0) _textTail += visible;
 
         // 0) 自动填充硬窗口 —— 先于一切匹配检查。到期只关“填充”；认证结果继续观察（下面 2/3 步照走）。
         if (AutoFillAllowed && (_now() - _startedAt).TotalSeconds >= AutoFillWindowSeconds)
@@ -157,6 +157,9 @@ internal sealed class LoginFlow
             Reject("auth rejected: " + rej.Phrase);
             return NextPending();
         }
+
+        // 本轮没判出事件 → 旧前缀里已确认没有可判定事件，可以裁掉（只保留跨块拼短语的尾巴 + 最后一段可见文本）。
+        TrimTextTailForScan();
 
         // 2) 提示分类：只要还在观察认证结果就做。窗口到期 / 自动填充已停时（AutoFillAllowed=false）
         //    ClassifyLine 只认“重复索取已发过的凭据 → 被拒”，绝不发送（观察 ≠ 允许发送）。
@@ -378,6 +381,29 @@ internal sealed class LoginFlow
     }
 
     private static bool EndsWithAny(string s, char[] ends) => s.Length > 0 && Array.IndexOf(ends, s[^1]) >= 0;
+
+    /// <summary>短语最长长度（跨块拼短语时保留的尾巴长度）。</summary>
+    private static readonly int MaxPhraseLen = ComputeMaxPhraseLen();
+
+    private static int ComputeMaxPhraseLen()
+    {
+        int m = 1;
+        foreach (var p in AuthRejectedPhrases) if (p.Length > m) m = p.Length;
+        foreach (var p in SessionEnteredPhrases) if (p.Length > m) m = p.Length;
+        return m;
+    }
+
+    /// <summary>
+    /// 在「本轮没判出事件」之后精简 _textTail：保留 (a) 跨块拼短语需要的尾巴 MaxPhraseLen-1 个字符，
+    /// (b) 最后 ≥4096 个可见字符（保证“最后一行像 shell 提示符”这类行级证据仍可判断）。
+    /// 裁之前已经对**未截断**的整段 _textTail 做过判定 —— 任何已出现的短语 / 成功证据都当场生效了 ——
+    /// 所以被裁掉的旧前缀可证明不含可判定事件，裁不裁不影响结论：整段输入与任意分块输入结果一致。
+    /// </summary>
+    private void TrimTextTailForScan()
+    {
+        int keep = Math.Max(MaxPhraseLen - 1, 4096);
+        if (_textTail.Length > keep) _textTail = _textTail[^keep..];
+    }
 
     /// <summary>在可见文本里找“最早出现的明确认证拒绝短语”：返回 (下标, 短语)，没有则下标 -1。</summary>
     private static (int Index, string? Phrase) FindEarliestPhrase(string text, string[] phrases)
