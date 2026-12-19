@@ -990,6 +990,122 @@ internal static class SelfTest
                 "③ 提示与控制序列同块 / 分两块（块间 Tick）→ 写出相同字节", $"whole={string.Join("|", rigWhole.Writes)} split={string.Join("|", rigSplit.Writes)}");
         }
 
+
+        Console.WriteLine("[18] 复审（8760815）：超时后重复提示 = 被拒；同块“成功+权限错误”按事件顺序");
+        {
+            // ③ 窗口到期后（没有任何 Permission denied）收到重复 Password: → 仍记 AuthRejected
+            var clock = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
+            var f = NewFlow(flowProfile, () => clock);
+            f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
+            clock = clock.AddSeconds(61);
+            var a = f.Feed(B("some text\r\n"));
+            Check(a == LoginFlow.Step.Stop && f.StopReason is not null && f.StopReason!.Contains("expired") && !f.AuthRejected,
+                "③ 先触发窗口到期（无拒绝语）", $"a={a} rej={f.AuthRejected} stop={f.StopReason}");
+            var b = f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
+            Check(f.AuthRejected && f.AuthRejectedReason is not null && f.AuthRejectedReason!.Contains("password prompt appeared again"),
+                "③ 超时后重复 Password:（无 Permission denied）→ 仍记 AuthRejected", $"step={b} rej={f.AuthRejected} why={f.AuthRejectedReason}");
+            Check(!f.SessionEntered && !f.CanAutoFill, "③ 仍未确认登录、不可再填充");
+            Check(Program.DecideAfterExit(255, true, 1, 0, sessionEntered: false, authRejected: f.AuthRejected, everHealthy: true, passwordSent: true, otpSent: false, nodeOptimize: true) == Program.ExitDecision.Exit,
+                "③ 历史 everHealthy=true + 本轮已发凭据 + 超时后重复提示 + 255 → 不重连");
+        }
+        {
+            // ③ 窗口到期后重复 CERN 2nd factor 提示 → AuthRejected
+            var clock = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
+            var f = NewFlow(flowProfile, () => clock);
+            f.Feed(B("Password: "));
+            f.Feed(B("Your 2nd factor (pezhao): "));
+            clock = clock.AddSeconds(61);
+            f.Feed(B("x\r\n"));
+            f.Feed(B("Your 2nd factor (pezhao): "));
+            Check(f.AuthRejected && f.AuthRejectedReason is not null && f.AuthRejectedReason!.Contains("verification prompt appeared again"),
+                "③ 超时后重复 CERN 2nd factor 提示（无拒绝语）→ AuthRejected", $"rej={f.AuthRejected} why={f.AuthRejectedReason}");
+            Check(!f.SessionEntered, "③ 未被判为进入会话");
+        }
+        {
+            // ③ 未保存密码（用户手输）：超时后出现密码提示 → 不误判被拒、也不发送
+            var noPwd = new Profile { Name = "np", Secret = "JBSWY3DPEHPK3PXP", Password = null };
+            var clock = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
+            var f = NewFlow(noPwd, () => clock);
+            clock = clock.AddSeconds(61);
+            f.Feed(B("Password: "));
+            Check(!f.AuthRejected && !f.PasswordSent && f.PasswordPromptSeen,
+                "③ 未保存密码 + 超时后密码提示 → 不误判被拒、不发送", $"rej={f.AuthRejected} pwdSent={f.PasswordSent} seen={f.PasswordPromptSeen}");
+        }
+        {
+            // ③ 超时后“第一次”收到 OTP 提示（此前只发了密码）→ 不发送、不算被拒
+            var clock = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
+            var f = NewFlow(flowProfile, () => clock);
+            f.Feed(B("Password: "));
+            clock = clock.AddSeconds(61);
+            f.Feed(B("x\r\n"));
+            var b = f.Feed(B("Your 2nd factor (pezhao): "));
+            Check(b == LoginFlow.Step.None && !f.OtpSent && !f.AuthRejected && !f.CanAutoFill,
+                "③ 超时后首次出现 OTP 提示 → 不发送、不算被拒", $"b={b} otpSent={f.OtpSent} rej={f.AuthRejected}");
+        }
+        {
+            // ③ 生产路径（settle=150 + Tick）：超时后重复 Password: → Tick 确认后判 AuthRejected，且不再写入
+            var rig = new FlowRig(flowProfile);
+            rig.Feed("Password: "); rig.AdvanceTick(500); rig.Finish();
+            rig.AdvanceTick(61000);
+            rig.Feed("(pezhao@lxplus.cern.ch) Password: "); rig.AdvanceTick(500); rig.Finish();
+            Check(rig.Flow.AuthRejected && rig.Flow.AuthRejectedReason is not null && rig.Flow.AuthRejectedReason!.Contains("password prompt appeared again"),
+                "③ 生产路径：超时后重复 Password: → Tick 后仍判 AuthRejected", $"rej={rig.Flow.AuthRejected} why={rig.Flow.AuthRejectedReason}");
+            Check(rig.WritesRaw.Count == 1, "③ 超时后重复提示不再写入（总写入仍只有先前那次密码）", $"writes={rig.WritesRaw.Count}");
+        }
+        {
+            // ③ 生产路径：OTP 已发 + 超时 + 重复 2nd factor 提示 → AuthRejected
+            var rig = new FlowRig(flowProfile);
+            rig.Feed("Password: "); rig.AdvanceTick(500); rig.Finish();
+            rig.Feed("Your 2nd factor (pezhao): "); rig.AdvanceTick(500); rig.Finish();
+            rig.AdvanceTick(61000);
+            rig.Feed("Your 2nd factor (pezhao): "); rig.AdvanceTick(500); rig.Finish();
+            Check(rig.Flow.AuthRejected && rig.Flow.AuthRejectedReason is not null && rig.Flow.AuthRejectedReason!.Contains("verification prompt appeared again"),
+                "③ 生产路径：OTP 已发 + 超时 + 重复 2nd factor 提示 → AuthRejected", $"rej={rig.Flow.AuthRejected} why={rig.Flow.AuthRejectedReason}");
+        }
+        {
+            // ④ 同块：Last login + 登录后远端 Permission denied + 提示符 → 按事件先后判进入会话（不判认证失败）
+            var f = NewFlow(flowProfile);
+            f.Feed(B("Password: ")); f.Feed(B("Your 2nd factor (pezhao): "));
+            var c = f.Feed(B("Last login: x\r\ncat: /some/file: Permission denied\r\n[user@host ~]$ "));
+            Check(c == LoginFlow.Step.Stop && f.SessionEntered && !f.AuthRejected,
+                "④ 同块：Last login + Permission denied + 提示符 → 按事件顺序判进入会话、不判认证失败", $"c={c} sess={f.SessionEntered} rej={f.AuthRejected}");
+        }
+        {
+            // ④ 反向（拒绝在前）→ 判认证拒绝（不是“成功优先”）
+            var f = NewFlow(flowProfile);
+            f.Feed(B("Password: "));
+            var c = f.Feed(B("Permission denied, please try again.\r\nLast login: x\r\n[user@host ~]$ "));
+            Check(c == LoginFlow.Step.Stop && f.AuthRejected && !f.SessionEntered,
+                "④ 同块反向：Permission denied 在前 → 判认证拒绝（不是成功优先）", $"c={c} sess={f.SessionEntered} rej={f.AuthRejected}");
+        }
+        {
+            // ④ 整块 vs 所有字节切分位置 → 结果一致
+            (bool sess, bool rej, string? why) RunAfterAuth(string text, int splitAt)
+            {
+                var f = NewFlow(flowProfile);
+                f.Feed(B("(pezhao@lxplus.cern.ch) Password: "));
+                f.Feed(B("(pezhao@lxplus.cern.ch) Your 2nd factor (pezhao): "));
+                var bytes = B(text);
+                if (splitAt < 0) f.Feed(bytes);
+                else { f.Feed(bytes[..splitAt]); f.Feed(bytes[splitAt..]); }
+                return (f.SessionEntered, f.AuthRejected, f.AuthRejectedReason);
+            }
+            var cases = new[]
+            {
+                "Last login: x\r\ncat: /some/file: Permission denied\r\n[user@host ~]$ ",
+                "cat: /some/file: Permission denied\r\nLast login: x\r\n[user@host ~]$ ",
+            };
+            foreach (var text in cases)
+            {
+                var whole = RunAfterAuth(text, -1);
+                var bad = new List<int>();
+                for (int i = 1; i < B(text).Length; i++)
+                    if (!RunAfterAuth(text, i).Equals(whole)) bad.Add(i);
+                Check(bad.Count == 0, $"④ 整块与全部 {B(text).Length - 1} 个字节切分结果一致 → sess={whole.sess} rej={whole.rej}",
+                    bad.Count > 0 ? "不一致切分点: " + string.Join(",", bad) : null);
+            }
+        }
+
         Console.WriteLine();
         if (failed == 0)
         {

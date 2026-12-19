@@ -18,7 +18,11 @@
 #>
 param(
     [string]$Target = (Join-Path $PSScriptRoot 'app'),
-    [string]$Configuration = 'Release'
+    [string]$Configuration = 'Release',
+    # 以下三个只给自动化测试用（见 tests\deploy-regression.ps1）；正常运行不传：
+    [switch]$NoShortcut,               # 不刷新桌面快捷方式（测试用临时 Target 时避免改到用户桌面）
+    [scriptblock]$AfterSnapshotHook,   # 快照之后、复制之前执行（模拟“部署期间用户保存了档案”）
+    [string]$TestFailAfterRename = ''  # 把指定名字的旧文件改名后，模拟“复制新文件失败”（验证回滚）
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,46 +82,121 @@ if (Test-Path $profilesDir) {
 Write-Host "==> 复制到 $Target" -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
 
+# 测试钩子（只有测试传了参数才生效；正常运行不受影响）：
+#   -AfterSnapshotHook：快照之后、复制之前执行（模拟“部署期间用户在管理器里保存了档案”）
+#   -TestFailAfterRename：把某个被占用的旧文件改名后，模拟“复制新文件失败”（验证回滚）
+if ($AfterSnapshotHook) { & $AfterSnapshotHook $Target }
+
 # 用户平时直接双击桌面快捷方式启动 app\ 里的程序 —— 所以每次改完都必须部署到这里（只留 bin\ 的构建产物 = 用户双击到旧版）。
-# 如果用户此刻正开着 wtop 会话 / 管理器：exe/dll 被占用，Copy-Item 覆盖会失败。
-# Windows 允许重命名正在使用的 exe/dll → 把被占用的旧文件改名成 *.old-<时间戳>，再放新文件；
-# 正在跑的旧进程继续用改名后的旧文件（不受影响），新开的进程立刻用新版（热部署）。
-$hotRenamed = @()
-function Copy-DeployFile([string]$Src, [string]$Dst) {
+# 若用户此刻正开着 wtop 会话 / 管理器：exe/dll 被占用，Copy-Item 覆盖会失败 → 热部署（逐文件替换）。
+# 热部署要保证「要么整批换成功、要么整批回到原样」：
+#   · 只有“共享冲突/被占用”（ERROR_SHARING_VIOLATION 0x80070020 / ERROR_LOCK_VIOLATION 0x80070021，
+#     或消息里 being used by another process）才走“改名旧文件→放新文件”；磁盘满、权限、源文件读不到等其它错误
+#     立刻失败并整批回滚（不再一律改名重试）；
+#   · 每个文件替换前先备份旧文件到 .deploy-prev-<stamp>\（被占用文件改名成 *.old-<stamp>；失败时改回来，
+#     其它已替换的文件用备份拷回去）；
+#   · 任何一步失败 → 逆序回滚：新文件删掉 / 旧文件改名回来 / 备份拷回 → 原版本仍可启动；
+#   · 全部成功 → 删备份目录；*.old-*（旧进程还在用的改名文件）留到下次部署清理。
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$hotRenamed = New-Object System.Collections.Generic.List[string]
+$deployBackup = Join-Path $Target ('.deploy-prev-' + $stamp)
+$replaced = New-Object System.Collections.Generic.List[object]
+
+function Test-LockedError([System.Management.Automation.ErrorRecord]$ErrRecord) {
+    $e = $ErrRecord.Exception
+    while ($e -and -not ($e -is [System.IO.IOException])) { $e = $e.InnerException }
+    if ($null -eq $e) { return $false }
+    if ($e.HResult -eq -2147024864 -or $e.HResult -eq -2147024863) { return $true }   # 0x80070020 / 0x80070021
+    return ($e.Message -match 'being used by another process|used by another process|正由另一进程使用|正在使用')
+}
+
+function Restore-PreviousVersion {
+    for ($i = $replaced.Count - 1; $i -ge 0; $i--) {
+        $r = $replaced[$i]
+        try {
+            if ($r.OldPath -and (Test-Path -LiteralPath $r.OldPath)) {
+                if (Test-Path -LiteralPath $r.Dst) { Remove-Item -LiteralPath $r.Dst -Force -ErrorAction SilentlyContinue }
+                Move-Item -LiteralPath $r.OldPath -Destination $r.Dst -Force
+            } elseif ($r.Backup -and (Test-Path -LiteralPath $r.Backup)) {
+                Copy-Item -LiteralPath $r.Backup -Destination $r.Dst -Force
+            } elseif (-not $r.HadOld) {
+                Remove-Item -LiteralPath $r.Dst -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            Write-Host "  [rollback] 恢复失败 $($r.Dst): $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
+    $replaced.Clear()
+}
+
+function Install-DeployFile([string]$Src, [string]$Dst) {
+    $hadOld = Test-Path -LiteralPath $Dst
+    $backup = $null
+    if ($hadOld) {
+        $rel = $Dst.Substring($Target.Length).TrimStart('\')
+        $backup = Join-Path $deployBackup $rel
+        $bd = Split-Path $backup -Parent
+        if (-not (Test-Path -LiteralPath $bd)) { New-Item -ItemType Directory -Path $bd -Force | Out-Null }
+        Copy-Item -LiteralPath $Dst -Destination $backup -Force
+    }
+    $entry = [pscustomobject]@{ Dst = $Dst; HadOld = $hadOld; Backup = $backup; OldPath = $null }
+    $replaced.Add($entry)   # 先登记：就算这次 Copy 写到一半失败，回滚时也能用备份恢复
+
     try {
-        Copy-Item -Path $Src -Destination $Dst -Force -ErrorAction Stop
+        Copy-Item -LiteralPath $Src -Destination $Dst -Force -ErrorAction Stop
         return
     } catch {
-        # 多半是被占用（being used by another process）→ 改成“先改名旧文件、再复制新文件”
+        if (-not (Test-LockedError $_)) { throw }   # 非“被占用”→ 直接失败 → 外层整批回滚
     }
-    if (Test-Path $Dst) {
-        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $old = $Dst + '.old-' + $stamp
-        Move-Item -Path $Dst -Destination $old -Force
-        $script:hotRenamed += (Split-Path $Dst -Leaf)
+
+    if (-not $hadOld) { throw "目标文件被占用但不存在旧文件：$Dst" }
+    $oldPath = $Dst + '.old-' + $stamp
+    Move-Item -LiteralPath $Dst -Destination $oldPath -Force
+    $entry.OldPath = $oldPath
+    $hotRenamed.Add((Split-Path $Dst -Leaf)) | Out-Null
+    if ($TestFailAfterRename -ne '' -and (Split-Path $Dst -Leaf) -eq $TestFailAfterRename) {
+        throw [System.IO.IOException]::new("simulated copy failure after rename: $TestFailAfterRename (test hook)")
     }
-    Copy-Item -Path $Src -Destination $Dst -Force -ErrorAction Stop
+    Copy-Item -LiteralPath $Src -Destination $Dst -Force -ErrorAction Stop
 }
 
-# 清掉上一次热部署遗留的 .old-*（现在没被占用能删就删；删不掉的忽略）
-Get-ChildItem $Target -Recurse -Force -Filter '*.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
-    try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch { }
-}
+try {
+    # 清掉上一次热部署遗留的 *.old-* 与失败残留的 .deploy-prev-*（现在没被占用能删就删；删不掉的忽略）
+    Get-ChildItem $Target -Recurse -Force -Filter '*.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
+        try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch { }
+    }
+    Get-ChildItem $Target -Force -Directory -Filter '.deploy-prev-*' -ErrorAction SilentlyContinue | ForEach-Object {
+        try { Remove-Item $_.FullName -Recurse -Force -ErrorAction Stop } catch { }
+    }
 
-Get-ChildItem $distDir -Force | Where-Object { $_.Name -ne 'data' } | ForEach-Object {
-    $item = $_
-    $dst = Join-Path $Target $item.Name
-    if ($item.PSIsContainer) {
-        foreach ($sf in (Get-ChildItem $item.FullName -Recurse -Force -File)) {
-            $rel = $sf.FullName.Substring($item.FullName.Length).TrimStart('\')
-            $df = Join-Path $dst $rel
-            $dd = Split-Path $df -Parent
-            if (-not (Test-Path $dd)) { New-Item -ItemType Directory -Path $dd -Force | Out-Null }
-            Copy-DeployFile $sf.FullName $df
+    Get-ChildItem $distDir -Force | Where-Object { $_.Name -ne 'data' } | ForEach-Object {
+        $item = $_
+        $dst = Join-Path $Target $item.Name
+        if ($item.PSIsContainer) {
+            foreach ($sf in (Get-ChildItem $item.FullName -Recurse -Force -File)) {
+                $rel = $sf.FullName.Substring($item.FullName.Length).TrimStart('\')
+                $df = Join-Path $dst $rel
+                $dd = Split-Path $df -Parent
+                if (-not (Test-Path -LiteralPath $dd)) { New-Item -ItemType Directory -Path $dd -Force | Out-Null }
+                Install-DeployFile $sf.FullName $df
+            }
+        } else {
+            Install-DeployFile $item.FullName $dst
         }
-    } else {
-        Copy-DeployFile $item.FullName $dst
     }
+}
+catch {
+    Write-Host "==> 部署失败，正在回滚到部署前版本：$($_.Exception.Message)" -ForegroundColor Red
+    Restore-PreviousVersion
+    try {
+        $logDir = Join-Path $Target 'data\logs'
+        New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+        Add-Content -Path (Join-Path $logDir 'deploy.log') -Encoding UTF8 -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') [ERROR] deploy FAILED (rolled back): $($_.Exception.Message)"
+    } catch { }
+    throw
+}
+finally {
+    if (Test-Path -LiteralPath $deployBackup) { Remove-Item -LiteralPath $deployBackup -Recurse -Force -ErrorAction SilentlyContinue }
 }
 if ($hotRenamed.Count -gt 0) {
     Write-Host ("==> 热部署：以下被占用的文件已改名 *.old-* 再放入新版（正在跑的旧进程不受影响；新开的进程用新版）: " + ($hotRenamed -join ', ')) -ForegroundColor Yellow
@@ -126,16 +205,23 @@ if ($hotRenamed.Count -gt 0) {
 # dist 只是发布中转站，复制完就清掉，避免误双击到过期/中转的 exe
 if (Test-Path $distDir) { Remove-Item $distDir -Recurse -Force -ErrorAction SilentlyContinue }
 
-# 复制后核对：档案文件一个都不许变（变了就用快照还原并报错）
+# ---- 复制后核对：部署只动程序文件，绝不自动回滚用户数据 ----
+# 热部署允许管理器/会话开着 → 部署期间用户可能正好在管理器里保存了档案（密码/种子变了，或新建了档案）。
+# 这是合法的新数据：绝不能用旧快照覆盖回去（旧逻辑会误判成“部署破坏了数据”然后整份快照还原 → 丢用户修改）。
+# 这里只报告差异（快照仍留在 data\backups 供人工排查）；不回滚、不报错。
 $changedProfiles = @()
 foreach ($name in $profilesBefore.Keys) {
     $f = Join-Path $profilesDir $name
-    $now = if (Test-Path $f) { (Get-FileHash $f -Algorithm SHA256).Hash } else { '(missing)' }
+    $now = if (Test-Path -LiteralPath $f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash } else { '(missing)' }
     if ($now -ne $profilesBefore[$name]) { $changedProfiles += $name }
 }
-if ($changedProfiles.Count -gt 0) {
-    if ($snapshotDir) { Copy-Item (Join-Path $snapshotDir '*.bin') $profilesDir -Force }
-    throw "部署后发现档案被改动：$($changedProfiles -join ', ') —— 已用快照 $snapshotDir 还原，请检查 deploy.ps1！"
+$addedProfiles = @()
+if (Test-Path -LiteralPath $profilesDir) {
+    $addedProfiles = @(Get-ChildItem -LiteralPath $profilesDir -Filter '*.bin' -File | Where-Object { -not $profilesBefore.ContainsKey($_.Name) } | ForEach-Object { $_.Name })
+}
+$profilesUntouched = ($changedProfiles.Count -eq 0 -and $addedProfiles.Count -eq 0)
+if (-not $profilesUntouched) {
+    Write-Host ("==> 注意：部署期间档案有变化（多半是你在管理器里保存了；已保留新内容，未回滚）: 改动=[{0}] 新增=[{1}]" -f ($changedProfiles -join ', '), ($addedProfiles -join ', ')) -ForegroundColor Yellow
 }
 
 $cli = Join-Path $Target 'wtop.exe'
@@ -226,6 +312,9 @@ $desktop = [Environment]::GetFolderPath('Desktop')
 $lnkLauncher = Join-Path $desktop 'wt-otp.lnk'
 $lnkFolder = Join-Path $desktop 'wt-otp 所在文件夹.lnk'
 $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
+if ($NoShortcut) {
+    Write-Host "==> -NoShortcut：跳过桌面快捷方式刷新（测试用）" -ForegroundColor Yellow
+} else {
 try {
     $ws = New-Object -ComObject WScript.Shell
 
@@ -255,13 +344,15 @@ try {
 catch {
     Write-Host "创建快捷方式失败（不影响使用）：$($_.Exception.Message)" -ForegroundColor Yellow
 }
+}
 
 # ---- 部署日志（logs\deploy.log） ----
 try {
     $logDir = Join-Path $Target 'data\logs'
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
     $backupName = if ($snapshotDir) { Split-Path $snapshotDir -Leaf } else { '-' }
-    Add-Content -Path (Join-Path $logDir 'deploy.log') -Encoding UTF8 -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') [INFO ] deploy ok: target=$Target profiles=$($profilesBefore.Count) untouched=True backup=$backupName"
+    $untouchedText = if ($profilesUntouched) { 'True' } else { 'False' }
+    Add-Content -Path (Join-Path $logDir 'deploy.log') -Encoding UTF8 -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') [INFO ] deploy ok: target=$Target profiles=$($profilesBefore.Count) untouched=$untouchedText backup=$backupName changed=[$($changedProfiles -join ',')] added=[$($addedProfiles -join ',')]"
 } catch { }
 
 Write-Host ''

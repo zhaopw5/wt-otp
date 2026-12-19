@@ -189,6 +189,14 @@ dotnet run --project .\wtop.csproj -- selftest
 （Windows 允许重命名正在使用的 exe/dll）——正在跑的旧进程继续用旧文件不受影响，**新开的窗口/连接立刻是新版**；
 旧的 `.old-*` 会在下次部署时自动清理。部署完可看 `logs\deploy.log` 的 `deploy ok … untouched=True`。
 
+**热部署的原子性 / 数据安全（第四轮复审）**：逐文件替换前先把旧文件备份到 `app\.deploy-prev-<stamp>\`；
+**只有“被占用/共享冲突”**（ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION）才走“改名旧文件 → 放新文件”，
+磁盘满/权限/源文件读不到等其它错误立刻失败；任何一步失败 → **逆序整批回滚**（新文件删掉 / 旧文件改名回来 /
+备份拷回）→ 原版本仍可启动；成功后删备份。**部署只动程序文件，绝不再自动回滚档案**：热部署期间用户在管理器里
+保存/新增的档案会被保留，部署结尾只报告 `部署期间档案有变化（已保留新内容，未回滚）` 且 `deploy.log` 记
+`untouched=False`（快照只是留作人工备查）。回归：`tests\deploy-regression.ps1`（临时 Target、`-NoShortcut`、
+测试钩子 `-AfterSnapshotHook` / `-TestFailAfterRename`，全程假档案内容，不碰真实 `app\data`/桌面快捷方式）。
+
 ## 目录约定
 
 ```
@@ -340,6 +348,15 @@ wtop --lang zh list      # 只影响本次调用
 9. 退出后要不要重连由 `DecideAfterExit()` 判定（纯函数）：认证被拒 → 退出；从没登录过且连提示都没见到
    （多半节点连不上）且开了节点择优 → 换节点重试（≤3 次）；只有「确认进入过会话（本次或之前）」才按掉线
    重连；`autoReconnect` 关 / 到达 `maxReconnect` / exit 0 → 退出。
+10. **超时后仍“观察提示”**（第四轮复审 P1）：`AutoFillAllowed=false` 只表示不再发送；窗口到期后
+    `ProcessText`/`Tick` 仍继续做整行分类 —— 若再次出现“已自动发过的凭据”的提示（重复 `Password:` /
+    重复 `Your 2nd factor`）→ 记 `AuthRejected`（即使没有任何 `Permission denied`）。未保存密码/用户手输的
+    场景不误判；到期后“第一次”出现的验证码提示也不会发送、不判拒。`InjectionGate.Cancel()` 只关“发送权限”
+    （`TryWrite` 复查），**不停** `Tick` 的观察。
+11. **按事件在输出流中的先后推进状态**（第四轮复审 P2）：同一块里既出现 `Last login …` 又有登录后的远端
+    `Permission denied` 时，比较两者在可见文本里最早出现的位置 —— 谁在前谁生效（不再“先查拒绝再看成功”）。
+    所以 `Last login … + Permission denied + 提示符` 整块到达与任意切分结果一致；反过来 `Permission denied`
+    在前仍然判认证拒绝。
 
 **已知残余风险**（纯文本旁路代理的固有局限）：
 - 在 60 秒窗口内，如果某主机登录成功后既没有 `Last login`、提示符样式也认不出，且恰好又出现一条
@@ -478,3 +495,12 @@ profile=sysu01 attempt #2 starting node=137.138.154.90
 | P1 停止填充后不再观察认证结果 | 状态拆开：`AutoFillAllowed`（能否发）vs `StillObservingAuth`（还要不要看认证结果）。窗口到期只 `CloseAutoFill`；`Feed()` 之后照常检测 `AuthRejectedPhrases` 与 `SessionEntered`（超时后 Permission denied 仍记 AuthRejected；超时后 Last login 仍算确认登录）；`SessionEntered` 后 `StillObservingAuth=false`（远端 Permission denied 不再改判）。`StopReason` 保留首次停止原因，`AuthRejectedReason` 另记，日志 `auth rejected (observed after auto-fill stopped: …)` |
 | P2 提示后控制序列让候选失效 | 新增 `AnsiTextFilter`（流式、跨块状态机）：CSI（颜色/光标/清屏…）、OSC（标题，BEL/ST 结束）、DCS/PM/APC、两字节 ESC、字符集选择；不完整序列 `HasPending` → `Tick` 保守不确认；畸形序列丢弃后把字符按可见处理。`LoginFlow` 的整行缓冲与短语判断改用过滤后的可见文本。测试覆盖光标显示、颜色设置/重置、**每个字节切分点 + 块间 Tick**、不完整序列、控制序列后有正文、同块/分块 |
 | P2 普通双因素说明被当验证码被拒 | 删除 “OtpSent 后出现 2nd factor/two-factor/two factor 字样 → AuthRejected” 的关键词规则；重复验证码**提示**改由结构化分类判（整行像提示 + 命中验证码关键词 + 已 OtpSent）。普通说明（如 `Please set up two-factor authentication…`）不判拒绝；之后的 Last login 正常进入会话；真正重复提示 / `Invalid verification code` 仍拒绝。整块 vs 逐字节结果一致 |
+
+### 第四轮复审修复（8760815 → 本次）
+
+| 复审项 | 修复 |
+|---|---|
+| P1 热部署期间保存档案被旧快照回滚 | `deploy.ps1` **不再自动回滚用户数据**：复制后只比对/报告档案差异（快照仍留在 `data\backups` 供人工备查），不再 `Copy-Item snapshot → profiles` 覆盖；`deploy.log` 记 `untouched=False changed=[…] added=[…]`。测试 T1（`tests\deploy-regression.ps1`）：快照后改 `cern.bin` + 新增 `newprofile.bin` → 部署后新内容仍在、`newprofile.bin` 仍在、快照仍是旧内容、退出 0 |
+| P1 改名后二次复制失败旧文件没恢复 | `deploy.ps1` 重写热替换：只把共享冲突(0x80070020/0x80070021)当可热替换；替换前备份旧文件到 `.deploy-prev-<stamp>\`；任何一步失败 → 逆序整批回滚（新文件删 / `.old-*` 改名回 / 备份拷回）；成功后删备份；失败写 `deploy.log [ERROR] deploy FAILED (rolled back)`。测试 T2：锁住 `wtop.dll` → 走改名 → `-TestFailAfterRename wtop.dll` 触发失败 → 回滚后全部文件哈希与部署前一致、无 `.old-*`/`.deploy-prev-*` 残留、`wtop.exe selftest` 通过（原版本可启动）；T3：非占用失败（`wtop.pdb` 共享冲突不可读）→ 不热改名、整批回滚 |
+| P1 超时后漏掉“重复认证提示” | `Feed()` 在窗口到期后仍做提示分类（`ProcessText`/`Tick` 只要求 `StillObservingAuth`，不再要求 `AutoFillAllowed`）；`ClassifyLine` 在 `AutoFillAllowed=false` 时**只认“重复索取已发过的凭据 → AuthRejected”**，绝不发送；未保存密码/手输场景不误判；到期后首次出现的提示不发送不判拒。`InjectionGate.Cancel()` 只关发送权限（`TryWrite` 复查），不再拦 `Tick` 的观察。测试：超时后重复 `Password:` / 重复 `Your 2nd factor` → `AuthRejected`（无 `Permission denied`）；`everHealthy=true` + 超时后重复提示 + 255 → `DecideAfterExit=Exit`；settle=150+Tick 生产路径同样覆盖 |
+| P2 同块“成功信息 + 登录后权限错误”误判 | `Feed()` 改为**按事件在可见文本中的先后**判定：分别找“最早拒绝短语”和“最早进入会话证据”（`Last login` 横幅 / shell 提示符行起点），谁在前谁生效；不再“先查拒绝再看成功”。测试：`Last login… + Permission denied + 提示符` 同块 → SessionEntered 不拒绝，且**整块与全部 65 个字节切分点结果一致**；反向（Permission denied 在前）→ 仍判 AuthRejected，同样全部切分一致 |

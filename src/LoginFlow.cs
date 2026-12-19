@@ -141,25 +141,26 @@ internal sealed class LoginFlow
         if (AutoFillAllowed && (_now() - _startedAt).TotalSeconds >= AutoFillWindowSeconds)
             CloseAutoFill("auto-fill window expired (" + AutoFillWindowSeconds + "s)");
 
-        // 1) 明确认证拒绝信息 → AuthRejected（停止填充 + 调用方不再重连）。即使在窗口到期后 / 填充已停也要记。
-        foreach (var phrase in AuthRejectedPhrases)
-        {
-            if (_textTail.Contains(phrase, StringComparison.OrdinalIgnoreCase))
-            {
-                Reject("auth rejected: " + phrase);
-                return NextPending();
-            }
-        }
-
-        // 2) 正向证据：Last login 横幅 / shell 提示符行 → 已确认进入会话 → 不再观察、不再填充。
-        if (LooksLikeSessionEntered(_textTail))
+        // 1) 按「事件在输出流里出现的先后」推进状态：在累计可见文本里分别找“最早的拒绝短语”和
+        //    “最早的进入会话证据”（Last login 横幅 / shell 提示符行），谁在前谁生效。
+        //    不能先查拒绝再看成功——否则同一块里 “Last login … + 登录后远端 Permission denied”
+        //    会被先判成认证拒绝，而同一内容拆成两块到达时又会被正确忽略（结果依赖分块）。
+        var rej = FindEarliestPhrase(_textTail, AuthRejectedPhrases);
+        var sessIdx = SessionEvidenceIndex(_textTail);
+        if (sessIdx >= 0 && (rej.Index < 0 || sessIdx < rej.Index))
         {
             EnterSession();
             return NextPending();
         }
+        if (rej.Index >= 0)
+        {
+            Reject("auth rejected: " + rej.Phrase);
+            return NextPending();
+        }
 
-        // 3) 提示分类（只在还允许自动填充时）
-        if (AutoFillAllowed) ProcessText(visible);
+        // 2) 提示分类：只要还在观察认证结果就做。窗口到期 / 自动填充已停时（AutoFillAllowed=false）
+        //    ClassifyLine 只认“重复索取已发过的凭据 → 被拒”，绝不发送（观察 ≠ 允许发送）。
+        ProcessText(visible);
         return NextPending();
     }
 
@@ -175,7 +176,7 @@ internal sealed class LoginFlow
             CloseAutoFill("auto-fill window expired (" + AutoFillWindowSeconds + "s)");
             return NextPending();
         }
-        if (!AutoFillAllowed) return NextPending();
+        if (!StillObservingAuth) return NextPending();
         if (_candidateLine is null || PromptSettleMs <= 0) return NextPending();
         if (_ansi.HasPending) return NextPending(); // 控制序列还没收完（跨块）→ 保守：先不确认提示
         if ((_now() - _lastDataAt).TotalMilliseconds < PromptSettleMs) return NextPending();
@@ -202,7 +203,7 @@ internal sealed class LoginFlow
     {
         foreach (char c in text)
         {
-            if (!CanAutoFill) return;
+            if (!StillObservingAuth) return;
             if (c == '\n')
             {
                 // 行被换行结束：若它是“像提示且命中关键词”的候选 → 现在可以判定。
@@ -213,7 +214,7 @@ internal sealed class LoginFlow
                     _line = "";
                     _lineConsumed = true;
                     ClassifyLine(cand);
-                    if (!CanAutoFill) return;
+                    if (!StillObservingAuth) return;
                     _lineConsumed = false;
                 }
                 _line = "";
@@ -241,7 +242,7 @@ internal sealed class LoginFlow
                 // 同步模式（测试用）：到冒号/问号就立即判定。
                 _lineConsumed = true;
                 ClassifyLine(clean);
-                if (!CanAutoFill) return;
+                if (!StillObservingAuth) return;
                 _line = "";
                 _lineConsumed = false;
             }
@@ -297,6 +298,13 @@ internal sealed class LoginFlow
                 Reject("auth rejected: password prompt appeared again after injecting password (wrong password?)");
                 return true;
             }
+            if (!AutoFillAllowed)
+            {
+                // 自动填充窗口已过 / 已停填充：仍观察（单次密码提示不是“重复索取”，不算被拒），但绝不再发。
+                _textTail = "";
+                OnNotice?.Invoke($"password prompt seen (pattern={pwdPat}) after auto-fill stopped -> not injecting");
+                return true;
+            }
             _textTail = "";
             PasswordSent = true;
             _pending.Enqueue(Step.SendPassword);
@@ -309,6 +317,13 @@ internal sealed class LoginFlow
         {
             // 已发过验证码、又出现“像提示”的验证码行 → 被拒 / 种子过期（普通 announcement 不在此列）。
             Reject("auth rejected: verification prompt appeared again after injecting code (code rejected / seed outdated?)");
+            return true;
+        }
+        if (!AutoFillAllowed)
+        {
+            // 窗口已过：不再发验证码；单次验证码提示也不算被拒（用户可手动输入）。
+            _textTail = "";
+            OnNotice?.Invoke($"otp prompt seen (pattern={otpPat}) after auto-fill stopped -> not injecting");
             return true;
         }
         _textTail = "";
@@ -364,23 +379,47 @@ internal sealed class LoginFlow
 
     private static bool EndsWithAny(string s, char[] ends) => s.Length > 0 && Array.IndexOf(ends, s[^1]) >= 0;
 
+    /// <summary>在可见文本里找“最早出现的明确认证拒绝短语”：返回 (下标, 短语)，没有则下标 -1。</summary>
+    private static (int Index, string? Phrase) FindEarliestPhrase(string text, string[] phrases)
+    {
+        int best = -1;
+        string? bestPhrase = null;
+        foreach (var ph in phrases)
+        {
+            int i = text.IndexOf(ph, StringComparison.OrdinalIgnoreCase);
+            if (i >= 0 && (best < 0 || i < best)) { best = i; bestPhrase = ph; }
+        }
+        return (best, bestPhrase);
+    }
+
     /// <summary>
-    /// 是否已“进入会话”（正向证据）：
+    /// “进入会话”的正面证据在 text 里最早出现的位置（没有则 -1）：
     ///   · Last login / Last failed login 横幅（sshd 在认证通过后才打印）；
-    ///   · 或最后一行看起来是 shell 提示符（去掉尾部空行后，以 $ # > % ~ ❯ ➜ → » λ 结尾）。
+    ///   · 或最后一个非空行看起来是 shell 提示符（以 $ # > % ~ ❯ ➜ → » λ 结尾）—— 位置按该行起点算，
+    ///     这样和拒绝短语比先后时，语义等于“拆成两块时哪块先到”。
     /// 认不出的提示符只影响 everHealthy/重连；不会让超时变成功。
     /// </summary>
-    private static bool LooksLikeSessionEntered(string text)
+    private static int SessionEvidenceIndex(string text)
     {
+        int best = -1;
         foreach (var ph in SessionEnteredPhrases)
-            if (text.Contains(ph, StringComparison.OrdinalIgnoreCase)) return true;
+        {
+            int i = text.IndexOf(ph, StringComparison.OrdinalIgnoreCase);
+            if (i >= 0 && (best < 0 || i < best)) best = i;
+        }
 
-        var t = text.TrimEnd('\r', '\n', ' ');
-        int nl = t.LastIndexOf('\n');
-        if (nl >= 0) t = t[(nl + 1)..];
-        t = Program.CleanLine(t).Trim();
-        if (t.Length == 0) return false;
-        return EndsWithAny(t, ShellPromptEnds);
+        int end = text.Length;
+        while (end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\n' || text[end - 1] == '\r' || text[end - 1] == '\t')) end--;
+        if (end > 0)
+        {
+            int start = text.LastIndexOf('\n', end - 1) + 1;
+            var line = Program.CleanLine(text[start..end]).Trim();
+            if (line.Length > 0 && EndsWithAny(line, ShellPromptEnds))
+            {
+                if (best < 0 || start < best) best = start;
+            }
+        }
+        return best;
     }
 }
 
@@ -431,7 +470,9 @@ internal sealed class InjectionGate
         lock (_gate)
         {
             var list = new List<LoginFlow.Step>();
-            if (_cancelled) return list;
+            // NOTE: _cancelled only closes the *send* permission (TryWrite re-checks it); Tick must keep
+            // running in observe mode after auto-fill stopped, otherwise "repeated prompt after timeout"
+            // could never be recognised as auth rejection.
             var s = flow.Tick();
             if (s != LoginFlow.Step.None) list.Add(s);
             while (flow.HasPending)
