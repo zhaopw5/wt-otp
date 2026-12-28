@@ -272,13 +272,13 @@ internal sealed class MainForm : Form
         try
         {
             ProfileStore.Save(profile);
-            GuiLog($"saved: {profile.Name} secret={Log.Mask(profile.Secret)}");
+            GuiLog($"saved: {profile.Name}");
             return true;
         }
         catch (Exception ex)
         {
-            Log.Error("gui", $"save failed: {profile.Name}: {ex}");
-            MessageBox.Show(this, I18n.T("gui.err.saveFailed", ex.Message), I18n.T("gui.errorTitle"),
+            Log.Error("gui", $"save failed: {profile.Name}: {Diag.ErrorSummary(ex)}");
+            MessageBox.Show(this, I18n.T("gui.err.saveFailed", Diag.ErrorSummary(ex)), I18n.T("gui.errorTitle"),
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return false;
         }
@@ -292,7 +292,7 @@ internal sealed class MainForm : Form
 
         using var dlg = new ProfileDialog(current);
         var dr = dlg.ShowDialog(this);
-        GuiLog($"edit dialog closed: result={dr} name={dlg.Result?.Name ?? "<null>"} secret={Log.Mask(dlg.Result?.Secret)}");
+        GuiLog($"edit dialog closed: result={dr} name={dlg.Result?.Name ?? "<null>"}");
         if (dr != DialogResult.OK || dlg.Result is null) return;
 
         var result = dlg.Result;
@@ -305,7 +305,7 @@ internal sealed class MainForm : Form
                 if (ans != DialogResult.Yes) return;
             }
             if (!TrySaveProfile(result)) return;
-            try { ProfileStore.Delete(current.Name); } catch (Exception ex) { Log.Error("gui", $"delete old failed: {current.Name}: {ex}"); }
+            try { ProfileStore.Delete(current.Name); } catch (Exception ex) { Log.Error("gui", $"delete old failed: {current.Name}: {Diag.ErrorSummary(ex)}"); }
         }
         else
         {
@@ -458,7 +458,6 @@ internal sealed class MainForm : Form
         if (p is null) return;
 
         var command = p.BuildDefaultCommand();
-        ConnectLog($"command=[{command}]");
         if (string.IsNullOrWhiteSpace(command))
         {
             MessageBox.Show(this, I18n.T("gui.warn.noCommand", p.Name), I18n.T("gui.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -466,12 +465,17 @@ internal sealed class MainForm : Form
         }
 
         var wtop = Path.Combine(AppContext.BaseDirectory, "wtop.exe");
-        ConnectLog($"wtop=[{wtop}] exists={File.Exists(wtop)}");
         if (!File.Exists(wtop))
         {
             MessageBox.Show(this, I18n.T("gui.warn.noWtop", wtop), I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
+
+        // 一次用户连接 = 一个 sessionId：GUI 生成并写 Requested，然后随 --session-id 传给 wtop.exe，
+        // 同一 sessionId 串起 GUI / CLI / 子进程的诊断事件（docs/01）。
+        var sid = Diag.NewSessionId();
+        Diag.Event(sid, 0, DiagEvent.Requested, new DiagFields { Target = p.Name, Source = "user", CommandKind = "unknown", Mode = "conpty", Route = "unknown", Trusted = false });
+        ConnectLog($"session={sid} connect profile={p.Name}");
 
         var title = $"wtop - {p.Name}";
         try
@@ -482,8 +486,8 @@ internal sealed class MainForm : Form
             //     整个 "exe 参数..." 塞进一个引号里，WT 会把整串当可执行文件路径，报 0x80070002。
             //   · 用默认的 new-tab（加到最近的 WT 窗口）。别加 -w -1：本机上从 GUI 进程调
             //     `wt -w -1` 会挂住不出窗口。若原窗口最小化/在屏幕外，下面 BringToFront 会处理。
-            var wtArgs = $"new-tab --title {Quote(title)} {Quote(wtop)} ssh {p.Name}";
-            ConnectLog($"starting: wt.exe {wtArgs}");
+            var wtArgs = $"new-tab --title {Quote(title)} {Quote(wtop)} --session-id {sid} ssh {p.Name}";
+            ConnectLog("starting terminal tab");
             // 先把已有 WT 窗口从最小化/屏幕外找回来，保证新标签一出来就在眼前。
             WindowFocus.RestoreExisting();
             Process.Start(new ProcessStartInfo("wt.exe", wtArgs) { UseShellExecute = true });
@@ -495,18 +499,18 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            ConnectLog($"wt failed: {ex.Message} -> fallback direct wtop");
+            ConnectLog($"wt failed: {Diag.ErrorSummary(ex)} -> fallback direct wtop");
             // 没装 Windows Terminal（或不在 PATH）：直接起一个控制台窗口。
             try
             {
-                Process.Start(new ProcessStartInfo(wtop, $"ssh {p.Name}") { UseShellExecute = false });
+                Process.Start(new ProcessStartInfo(wtop, $"--session-id {sid} ssh {p.Name}") { UseShellExecute = false });
                 ConnectLog("direct wtop started");
                 _statusMsg.Text = I18n.T("gui.connected", p.Name);
             }
             catch (Exception ex2)
             {
-                ConnectLog($"direct wtop failed: {ex2.Message}");
-                MessageBox.Show(this, I18n.T("gui.connectFailed", ex2.Message), I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+                ConnectLog($"direct wtop failed: {Diag.ErrorSummary(ex2)}");
+                MessageBox.Show(this, I18n.T("gui.connectFailed", Diag.ErrorSummary(ex2)), I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
     }

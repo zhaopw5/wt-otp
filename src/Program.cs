@@ -5,6 +5,9 @@ namespace Wtop;
 
 public static class Program
 {
+    /// <summary>GUI 通过 `--session-id` 传进来的会话 ID（一次用户连接一个；缺省由 RunProxied 自己生成）。</summary>
+    private static string? _sessionIdOverride;
+
     public static int Main(string[] argv)
     {
         try { Console.OutputEncoding = Encoding.UTF8; } catch { /* 无控制台时忽略 */ }
@@ -15,14 +18,45 @@ public static class Program
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"wtop: {ex.Message}");
+            // 我们自己抛的 ArgumentException / InvalidOperationException / FileNotFoundException 是给用户看的文案；
+            // 其它异常只输出类别 + 系统错误码（不打印 ex.Message 原文 —— 可能带路径/命令/远端文本）。
+            if (ex is ArgumentException or InvalidOperationException or FileNotFoundException)
+            {
+                Console.Error.WriteLine($"wtop: {ex.Message}");
+            }
+            else
+            {
+                try { Log.Error("wtop", $"unhandled: {Diag.ErrorSummary(ex)}"); } catch { }
+                Console.Error.WriteLine($"wtop: 内部错误 ({Diag.ErrorSummary(ex)})");
+            }
             return 1;
         }
     }
 
+    /// <summary>
+    /// 摘掉全局参数 `--session-id &lt;id&gt;`（只处理 `--` 之前；同 --lang 的边界规则），返回 id。
+    /// 校验失败或缺失 → 返回 null（忽略非法值，不让它变成 ssh 的参数）。
+    /// </summary>
+    internal static string? ExtractSessionId(List<string> args)
+    {
+        int boundary = args.IndexOf("--");
+        if (boundary < 0) boundary = args.Count;
+        for (int i = 0; i < boundary; i++)
+        {
+            if (args[i] != "--session-id") continue;
+            string? v = i + 1 < boundary ? args[i + 1].Trim() : null;
+            args.RemoveAt(i); boundary--;
+            if (v is not null) { args.RemoveAt(i); boundary--; }
+            return (v is not null && Diag.IsValidSessionId(v)) ? v : null;
+        }
+        return null;
+    }
+
     private static int Dispatch(string[] argv)
     {
-        var args = StripGlobalOptions(argv.ToList(), out var langOverride);
+        var argList = argv.ToList();
+        _sessionIdOverride = ExtractSessionId(argList);
+        var args = StripGlobalOptions(argList, out var langOverride);
 
         var config = ConfigStore.Load();
         I18n.Load(langOverride ?? config.Lang);
@@ -238,6 +272,7 @@ public static class Program
 
     private static int RunProxied(Profile profile, string commandLine)
     {
+        var sessionId = _sessionIdOverride ?? Diag.NewSessionId();
         var key = profile.Key;
         Native.SetConsoleTitleW($"wtop - {profile.Name}");
 
@@ -260,9 +295,9 @@ public static class Program
         {
             nodePicker = NodePicker.Create(baseCommand, out var nodeWhy);
             if (nodePicker is null)
-                Log.Warn("wtop", $"node-pick: 不适用（{nodeWhy}）-> 用默认 ssh");
+                Log.Warn("wtop", "node-pick: not applicable -> default ssh");
             else
-                Log.Info("wtop", $"node-pick: enabled target={nodePicker.TargetHostName} jump={nodePicker.JumpAlias ?? "-"} override={nodePicker.OverridePattern} first=最快节点 reconnect=换节点");
+                Log.Info("wtop", "node-pick: enabled");
         }
 
         // 防断连 2/2：ssh 因连接丢失退出（exit 255）时自动重连，密码/验证码照旧自动填。
@@ -273,8 +308,16 @@ public static class Program
         if (int.TryParse(Environment.GetEnvironmentVariable("WTOP_RECONNECT_MAX"), out var mr) && mr >= 0)
             maxReconnect = mr;
 
-        PtyRunner.Debug($"command: {baseCommand}  autoReconnect={autoReconnect} maxReconnect={maxReconnect}");
-        Log.Info("wtop", $"profile={profile.Name} run: cmd=[{baseCommand}] autoReconnect={autoReconnect} maxReconnect={maxReconnect} nodeOptimize={nodeOptimize} digits={profile.Digits} period={profile.Period} algo={profile.Algorithm} havePassword={(string.IsNullOrEmpty(profile.Password) ? 0 : 1)} secret={Log.Mask(profile.Secret)}");
+        // 诊断（docs/01）：结构化事件只写白名单字段；命令原文、密钥、终端正文不进日志。
+        Diag.Event(sessionId, 0, DiagEvent.Requested, new DiagFields
+        {
+            Target = profile.Name, Source = "user", CommandKind = "unknown", Mode = "conpty", Route = "unknown", Trusted = false,
+        });
+        Diag.Event(sessionId, 0, DiagEvent.PlanResolved, new DiagFields
+        {
+            Target = profile.Name, Source = "process", CommandKind = "unknown", Mode = "conpty", Route = "unknown", Trusted = false,
+        });
+        Log.Info("wtop", $"profile={profile.Name} session={sessionId} start autoReconnect={autoReconnect} maxReconnect={maxReconnect} nodeOptimize={nodeOptimize}");
 
         int reconnectCount = 0;
         int delaySeconds = 1;
@@ -283,10 +326,11 @@ public static class Program
         while (true)
         {
             // 下面这些状态每场连接独立：重连后 LoginFlow 重新建一个，检测器重新武装，才能再自动填密码/验证码。
+            var attempt = reconnectCount + 1;
             var attemptStart = DateTime.Now;
             var lastOutputAt = attemptStart;
             var sshCarry = "";
-            var seenSshLines = new HashSet<string>();
+            var seenSshFaults = new HashSet<string>();
 
             // 节点优化：每次尝试前重新解析候选、并行探测（TCP+SSH banner），首次选最快、重连避开上次用的节点。
             string attemptCommand = baseCommand;
@@ -297,41 +341,37 @@ public static class Program
                 if (pick is not null)
                 {
                     attemptCommand = nodePicker.BuildCommand(baseCommand);
-                    nodeTag = $" node={pick.Ip}";
+                    nodeTag = " node=selected";
                 }
             }
-            Log.Info("wtop", $"profile={profile.Name} attempt #{reconnectCount + 1} starting{nodeTag}");
+            Log.Info("wtop", $"profile={profile.Name} attempt #{attempt} starting{nodeTag}");
 
-            using var runner = new PtyRunner();
+            var runner = new PtyRunner();
+            runner.OnChildStarted = () => Diag.Event(sessionId, attempt, DiagEvent.ChildStarted, new DiagFields
+            {
+                Target = profile.Name, Source = "process",
+            });
+            // 看到密码提示但档案没存密码 → 不自动注入（交给用户手输）；记一行日志便于核对。
             var flow = new LoginFlow(profile)
             {
-                // 看到密码提示但档案没存密码 → 不自动注入（交给用户手输）；记一行日志便于核对。
                 OnNotice = msg => Log.Info("wtop", msg),
             };
             var injector = new AutoFillInjector(
                 flow,
                 profile.Password,
                 ct => Totp.NowFresh(profile.Digits, profile.Period, profile.Algorithm, key, ct: ct),
-                Log.Mask(profile.Secret),
                 write: bytes => runner.WriteInput(bytes),
-                info: msg => { PtyRunner.Debug(msg); Log.Info("wtop", msg); },
+                info: msg => Log.Info("wtop", msg),
                 warn: msg => Log.Warn("wtop", msg),
-                error: msg => Log.Error("wtop", msg));
+                error: msg => Log.Error("wtop", msg),
+                sessionId: sessionId,
+                attempt: attempt);
 
-            // 提示识别与自动填充的状态机在 LoginFlow（见 LoginFlow.cs）；动作 → 发送闸门/写入在 AutoFillInjector：
-            //   · 按“整行”统一分类（跨块拼行；AnsiTextFilter 先把终端控制序列过滤成可见文本）：
-            //     同一行同时命中密码+验证码 → 歧义 → 谁都不填；
-            //   · 提示 = 冒号/问号结尾、命中关键词、且后面静默 ≥150ms（定时器 Tick 确认；文档里的 “password: xxx” 不算）；
-            //   · 没保存密码：识别密码提示但不发（不发空回车），验证码照常自动填；
-            //   · 自动填充硬窗口 60s（先于匹配检查）到期只停填充；认证结果继续观察（超时后的 Permission denied 仍记拒绝）；
-            //   · 只有正向证据（Last login / shell 提示符）才算 SessionEntered；进入会话后不再观察（远端 Permission denied 不算认证失败）；
-            //   · 注入任务可取消：状态机一停就 Cancel，真正写入前在锁内复查状态。
-            runner.OnLog = msg => Console.Error.WriteLine("[wtop] " + msg);
+            // runner.OnLog：诊断日志写 stderr 的旧回调已不再使用（原始文本不再输出）。
             runner.OnOutput = (buffer, count) =>
             {
                 lastOutputAt = DateTime.Now;
-                // 把 ssh 自己的报错行（Connection reset / timed out / client_loop / Connection closed 等）
-                // 记进日志，事后能判断掉线是“被重置”还是“超时无响应”。
+                // 把 ssh 自己的报错行归类成 TransportFault 事件（只记类别，不记原文/不记用户名/IP）。
                 var chunkText = Encoding.UTF8.GetString(buffer, 0, count);
                 var lines = (sshCarry + chunkText).Split('\n');
                 sshCarry = lines[^1].Length <= 300 ? lines[^1] : "";
@@ -339,11 +379,13 @@ public static class Program
                 {
                     var line = CleanLine(lines[li]);
                     if (line.Length == 0 || line.Length > 300) continue;
-                    if (IsSshErrorLine(line) && seenSshLines.Add(line))
+                    var kind = ClassifyTransportFault(line);
+                    if (kind is not null && seenSshFaults.Add(kind))
                     {
-                        Log.Warn("wtop", $"ssh: {line}");
-                        if (line.Contains("banner exchange", StringComparison.OrdinalIgnoreCase) && seenSshLines.Add("__banner_hint"))
-                            Log.Warn("wtop", "hint: \"banner exchange\" 超时常见于 ProxyJump 场景——顶层 ssh 的 ConnectTimeout 把跳板机(lxplus)的认证时间也算在内；现 ConnectTimeout=60");
+                        Diag.Event(sessionId, attempt, DiagEvent.TransportFault, new DiagFields
+                        {
+                            Transport = kind, Source = "terminal", Trusted = false,
+                        });
                     }
                 }
 
@@ -357,22 +399,87 @@ public static class Program
                 try { injector.Tick(); } catch { /* 定时器回调不能抛 */ }
             }, null, 50, 50);
 
-            int exitCode = runner.Run(attemptCommand);
-            injector.Cancel(); // 连接结束：取消还没写出去的任务
-            PtyRunner.Debug($"child exited code={exitCode}");
+            int exitCode = 0;
+            try
+            {
+                exitCode = runner.Run(attemptCommand);
+                injector.Cancel(); // 连接结束：取消还没写出去的任务
+
+                // 事实顺序：子进程退出 → 泵结束（输出/输入线程是否在时限内结束）→ 清理（finally 里 Dispose 后）
+                Diag.Event(sessionId, attempt, DiagEvent.ChildExited, new DiagFields
+                {
+                    ExitCode = runner.ExitCodeKnown ? exitCode : (int?)null,
+                    ErrorCategory = runner.ExitCodeKnown ? null : "exitcode-unknown",
+                    Source = "process",
+                });
+                Diag.Event(sessionId, attempt, DiagEvent.PumpEnded, new DiagFields
+                {
+                    Pump = (runner.OutputPumpJoined && runner.InputPumpJoined) ? "drained" : "timeout",
+                    Source = "process",
+                });
+            }
+            catch (Exception ex)
+            {
+                // 本地异常：映射成类别 + 系统错误码（不写 ex.Message 原文），然后交回 Main 的兜底。
+                Diag.Event(sessionId, attempt, DiagEvent.TransportFault, new DiagFields
+                {
+                    Transport = "local-error", Source = "process",
+                    ErrorCategory = Diag.ErrorCategoryOf(ex), ErrorCode = Diag.ErrorCodeOf(ex), Trusted = true,
+                });
+                Log.Error("wtop", $"attempt failed: {Diag.ErrorSummary(ex)}");
+                Diag.Event(sessionId, attempt, DiagEvent.Decision, new DiagFields
+                {
+                    Action = "stop", Reason = "local-error", Source = "process",
+                    RetriesUsed = reconnectCount, RetriesLimit = maxReconnect,
+                });
+                Diag.Event(sessionId, attempt, DiagEvent.SessionEnded, new DiagFields
+                {
+                    Action = "stop", Reason = "local-error", Source = "process",
+                });
+                Diag.Flush();
+                throw;
+            }
+            finally
+            {
+                try { tickTimer.Dispose(); } catch { }
+                try { runner.Dispose(); } catch { }
+                Diag.Event(sessionId, attempt, DiagEvent.CleanupDone, new DiagFields
+                {
+                    Action = "dispose",
+                    Pump = (runner.OutputPumpJoined && runner.InputPumpJoined) ? "drained" : "timeout",
+                    Source = "process",
+                });
+            }
+
             var lifetime = DateTime.Now - attemptStart;
             var sinceOutput = (int)(DateTime.Now - lastOutputAt).TotalSeconds;
             // 只有正向证据确认进入过会话（Last login / shell 提示符）才算 everHealthy；
-            // “发了密码/验证码”和“超时”都不算登录成功。
+            // “发了密码/验证码”和“超时”都不算登录成功。注意：这是终端文本证据（trusted=false），不是可信的 TargetConfirmed。
             if (flow.SessionEntered)
             {
                 everHealthy = true;
                 delaySeconds = 1; // 这一场真登录成功了，重连退避清零
+                Diag.Event(sessionId, attempt, DiagEvent.EvidenceObserved, new DiagFields
+                {
+                    Source = "terminal", Trusted = false, Reason = "session-entered",
+                });
             }
             Log.Info("wtop", $"child exited code={exitCode} sessionEntered={flow.SessionEntered} authRejected={flow.AuthRejected} authRejectedReason={flow.AuthRejectedReason ?? "-"} passwordSent={flow.PasswordSent} otpSent={flow.OtpSent} autoFillAllowed={flow.AutoFillAllowed} session={(int)lifetime.TotalMinutes}m{lifetime.Seconds}s lastOutput={sinceOutput}s ago everHealthy={everHealthy} stop={flow.StopReason ?? "-"}");
 
             var decision = DecideAfterExit(exitCode, autoReconnect, reconnectCount, maxReconnect,
                 flow.SessionEntered, flow.AuthRejected, everHealthy, flow.PasswordSent, flow.OtpSent, nodePicker is not null);
+            var reason = DecisionReasonCode(decision, exitCode, autoReconnect, reconnectCount, maxReconnect,
+                flow.SessionEntered, flow.AuthRejected, everHealthy, flow.PasswordSent, flow.OtpSent, nodePicker is not null);
+
+            Diag.Event(sessionId, attempt, DiagEvent.Decision, new DiagFields
+            {
+                Action = decision == ExitDecision.Exit ? "stop" : (decision == ExitDecision.RetryNode ? "retry-node" : "retry"),
+                Reason = reason,
+                RetriesUsed = reconnectCount,
+                RetriesLimit = maxReconnect,
+                Target = profile.Name,
+                Source = "process",
+            });
 
             if (decision == ExitDecision.Exit)
             {
@@ -383,8 +490,13 @@ public static class Program
                 }
                 else
                 {
-                    Log.Info("wtop", $"exit: not reconnecting (code={exitCode} autoReconnect={autoReconnect} sessionEntered={flow.SessionEntered} authRejected={flow.AuthRejected} passwordSent={flow.PasswordSent} otpSent={flow.OtpSent} everHealthy={everHealthy})");
+                    Log.Info("wtop", $"exit: not reconnecting (code={exitCode} reason={reason})");
                 }
+                Diag.Event(sessionId, attempt, DiagEvent.SessionEnded, new DiagFields
+                {
+                    Action = "stop", Reason = reason, ExitCode = exitCode, Source = "process",
+                });
+                Diag.Flush();
                 return exitCode;
             }
 
@@ -397,15 +509,38 @@ public static class Program
                 wait = 1;
                 Log.Warn("wtop", $"node-pick: attempt failed before any prompt (code={exitCode}) -> try another node");
             }
-            Log.Warn("wtop", $"disconnected (code={exitCode}) sessionEntered={flow.SessionEntered} authRejected={flow.AuthRejected} everHealthy={everHealthy} -> reconnect #{reconnectCount} in {wait}s (max={maxReconnect})" + (nodeRetry ? " [node switch]" : ""));
+            Log.Warn("wtop", $"disconnected (code={exitCode}) -> reconnect #{reconnectCount} in {wait}s (max={maxReconnect})" + (nodeRetry ? " [node switch]" : ""));
+            Diag.Event(sessionId, attempt, DiagEvent.RetryScheduled, new DiagFields
+            {
+                Action = nodeRetry ? "retry-node" : "retry",
+                WaitMs = wait * 1000,
+                RetriesUsed = reconnectCount,
+                RetriesLimit = maxReconnect,
+                Source = "process",
+            });
 
-            // 断线时在后台探一下网络（不挡重连）：区分「本机外网不通」还是「只有 CERN 不通」。
-            _ = Task.Run(() => Log.Warn("wtop", "probe at disconnect: " + ProbeOnDisconnect()));
-
+            // 断线时在后台探一下网络（不挡重连）—— docs/01：硬编码外站探测（lxplus/baidu）默认关闭，不再外连。
             Console.Write($"\r\n[wtop] 连接断开，{wait} 秒后自动重连（第 {reconnectCount} 次）；按 Ctrl+C 可取消。\r\n");
             Thread.Sleep(wait * 1000);
             // 回到循环顶部：新的 PtyRunner 重新进入原始模式，新的 LoginFlow 重新武装检测器，重新登录。
         }
+    }
+
+    /// <summary>把退出后的重连判定归成一个短原因码（诊断用；不改判定本身）。</summary>
+    internal static string DecisionReasonCode(ExitDecision decision, int exitCode, bool autoReconnect, int reconnectCount, int maxReconnect,
+        bool sessionEntered, bool authRejected, bool everHealthy, bool passwordSent, bool otpSent, bool nodeOptimize)
+    {
+        bool attemptedCreds = passwordSent || otpSent;
+        if (decision == ExitDecision.RetryNode) return "node-retry";
+        if (decision == ExitDecision.Reconnect) return "session-dropped";
+        if (exitCode != 255) return "exit-code-not-255";
+        if (authRejected) return "auth-rejected";
+        if (!everHealthy && !sessionEntered && !attemptedCreds && nodeOptimize && reconnectCount < 3) return "node-retry";
+        bool dropped = sessionEntered || everHealthy;
+        if (!dropped) return "no-session-evidence";
+        if (!autoReconnect) return "auto-reconnect-off";
+        if (maxReconnect > 0 && reconnectCount >= maxReconnect) return "limit-reached";
+        return "other";
     }
 
     internal enum ExitDecision { Exit, Reconnect, RetryNode }
@@ -471,21 +606,25 @@ public static class Program
         return exe + " -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=60 " + rest;
     }
 
-    private static readonly string[] SshErrorMarkers =
+    /// <summary>把 ssh 的本地报错文本行归成 TransportFault 类别（只记类别 token，不记原文）。非报错行返回 null。</summary>
+    internal static string? ClassifyTransportFault(string line)
     {
-        "client_loop", "ssh_dispatch_run_fatal", "Connection reset", "Connection timed out",
-        "Connection closed", "Connection to ", "Timeout, server", "not responding",
-        "Broken pipe", "Connection refused", "Network is unreachable", "No route to host",
-        "Operation timed out", "Killed by signal",
-    };
-
-    private static bool IsSshErrorLine(string line)
-    {
-        foreach (var m in SshErrorMarkers)
-            if (line.Contains(m, StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
+        if (line.Contains("Connection timed out", StringComparison.OrdinalIgnoreCase)) return "timeout";
+        if (line.Contains("Operation timed out", StringComparison.OrdinalIgnoreCase)) return "timeout";
+        if (line.Contains("Timeout, server", StringComparison.OrdinalIgnoreCase)) return "timeout";
+        if (line.Contains("not responding", StringComparison.OrdinalIgnoreCase)) return "timeout";
+        if (line.Contains("Broken pipe", StringComparison.OrdinalIgnoreCase)) return "brokenpipe";
+        if (line.Contains("Connection reset", StringComparison.OrdinalIgnoreCase)) return "reset";
+        if (line.Contains("Connection refused", StringComparison.OrdinalIgnoreCase)) return "refused";
+        if (line.Contains("Network is unreachable", StringComparison.OrdinalIgnoreCase)) return "unreachable";
+        if (line.Contains("No route to host", StringComparison.OrdinalIgnoreCase)) return "unreachable";
+        if (line.Contains("Connection closed", StringComparison.OrdinalIgnoreCase)) return "closed";
+        if (line.Contains("closed by remote host", StringComparison.OrdinalIgnoreCase)) return "closed";
+        if (line.Contains("client_loop", StringComparison.OrdinalIgnoreCase)) return "unknown";
+        if (line.Contains("ssh_dispatch_run_fatal", StringComparison.OrdinalIgnoreCase)) return "unknown";
+        if (line.Contains("Killed by signal", StringComparison.OrdinalIgnoreCase)) return "unknown";
+        return null;
     }
-
     private static readonly System.Text.RegularExpressions.Regex AnsiSeqRe =
         new(@"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][0-9A-Za-z]|\x1b[@-_]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)",
             System.Text.RegularExpressions.RegexOptions.Compiled);
@@ -498,32 +637,6 @@ public static class Program
         foreach (var ch in s)
             if (ch >= 0x20 && ch != 0x7f) sb.Append(ch);
         return sb.ToString().Trim();
-    }
-
-    /// <summary>断线时快速探测：CERN lxplus:22 与外网对照（www.baidu.com:80），区分「外网断了」还是「只有 CERN 不通」。</summary>
-    private static string ProbeOnDisconnect()
-    {
-        var parts = new List<string>
-        {
-            "lxplus.cern.ch:22=" + TcpProbe("lxplus.cern.ch", 22),
-            "www.baidu.com:80=" + TcpProbe("www.baidu.com", 80),
-        };
-        return string.Join(" ", parts);
-    }
-
-    private static string TcpProbe(string host, int port)
-    {
-        try
-        {
-            using var c = new System.Net.Sockets.TcpClient();
-            var task = c.ConnectAsync(host, port);
-            if (!task.Wait(5000)) return "timeout(5s)";
-            return c.Connected ? "ok" : "fail";
-        }
-        catch (Exception ex)
-        {
-            return "err(" + (ex.InnerException?.Message ?? ex.Message) + ")";
-        }
     }
 
     private static int CmdPasswd(List<string> args)

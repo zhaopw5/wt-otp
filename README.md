@@ -287,18 +287,21 @@ wt-otp\
 
 | 文件 | 什么时候写 | 能查到什么 |
 |---|---|---|
-| `logs\wtop.log` | 每次 `wtop ssh/run` 连接 | 用了哪个档案/命令、是否自动重连、检测到密码/验证码提示并注入（含命中的提示词、密钥首尾各 4 位）、子进程退出码；**填了验证码之后又出现 “2nd factor” 提示 → WARN 提示种子可能过期/验证码被拒** |
-| `logs\gui.log` | 管理器每次启动/编辑/保存/连接 | 打开编辑框时档案的密钥（首尾各 4 位）、对话框结果、保存成功/失败（含异常堆栈）、删除、同步旧密钥、连接命令与 wt.exe 启动结果 |
-| `logs\host.log` | 浏览器插件宿主 | 隧道建立/失败/重启、节点选择、状态变化 |
+| `logs\diag\<sessionId>.jsonl` | 每次连接的诊断事件（docs/01 起） | 一行一个 JSON 事件：`Requested / PlanResolved / ChildStarted / AuthRequested / AuthDeliveryResult / EvidenceObserved / TransportFault / ChildExited / PumpEnded / CleanupDone / Decision / RetryScheduled / SessionEnded` 等；字段是白名单枚举：`sessionId, attempt, elapsedMs, tsUtc, target, auth, authKind, transport, exitCode, pump, action, reason, retriesUsed, retriesLimit, source, errorCategory, errorCode, requestId, hopId, trusted, waitMs, dropped`。**没有命令原文、提示正文、密码、种子、验证码** |
+| `logs\wtop.log` | 每次 `wtop ssh/run` 连接 | 简短人读摘要：`profile=… session=… start`、`attempt #N starting`、`password injected` / `otp injected`、`child exited code=… sessionEntered=…`、`exit: … reason=…`、`disconnected … reconnect #N in Ns`；不再写命令行、提示词、种子首尾 |
+| `logs\gui.log` | 管理器启动/编辑/保存/连接 | 档案名、结果枚举、`session=<id> connect profile=…`；不写命令行/路径/密钥；异常只写 `errorCategory errorCode` |
+| `logs\host.log` | 浏览器插件宿主 | 隧道建立/失败/重启、节点选择、状态变化（docs/01 未改） |
 | `logs\launcher.log` | 每次双击桌面 `wt-otp` | 启动器是否成功拉起 `wtop-gui.exe`（找不到 exe / 启动失败会写 ERROR） |
 | `logs\deploy.log` | 每次 `deploy.ps1` | 部署是否成功、档案是否被改动（`untouched=True`）、部署前快照名 |
 
-约定：
+约定（docs/01 起）：
 
-- 每行 `时间 [级别] 消息`，按 2 MB 滚动一份（`*.log.1`），UTF-8。
-- **不记密码、种子、验证码原文**；只记「是否注入 / 命中的提示词 / 密钥首尾各 4 位（中间遮住）/ 长度」这类可核对信息。
-- 保存失败等异常会写 `ERROR` 并弹窗提示，不再静默吞掉；日志自身写失败不影响主流程。
-- 排查顺序：先看 `gui.log` 最后几行（保存/编辑动作）→ 看 `wtop.log`（连接/注入/重连）→ 看 `host.log`（插件隧道）。
+- **诊断事件**只收白名单字段 + 短枚举 token（`Diag.Sanitize` 把路径/中文/空格等一律记成 `invalid`）；原始异常映射成 `errorCategory + errorCode`（`win32` / `io` / `access` / `timeout` …），不写 `ex.Message` 与堆栈原文。
+- **不记密码、种子、验证码原文、命令原文、终端正文**；也不记用户名 / 本机路径 / IP。
+- 诊断文件按会话独立（`diag\<sessionId>.jsonl`）：GUI 点「连接」时生成 `sessionId` 并通过 `--session-id` 传给 `wtop.exe`，同一个 id 串起 GUI `Requested` 与 CLI/子进程事件；`attempt` 从 1 开始（会话级事件为 0）；`elapsedMs` 是本进程内自会话首事件的单调毫秒（跨进程用 `tsUtc` 对齐）。
+- 滚动/保留：单文件 1 MB（保留当前 + `.1` + `.2`）；启动时清理 >7 天或只留最近 50 个会话；`logs\wtop.log` 仍按 2 MB 滚动。
+- 写日志：有界队列（1024，满则丢事件并计数，下一个事件带 `dropped=N`）；写失败吞掉，不阻塞终端、不影响退出；`WTOP_DIAG=0` 可关闭诊断采集（原有脱敏保留）。
+- 排查顺序：先看 `diag\<sessionId>.jsonl`（结构化事件 + `Decision.reason`）→ `wtop.log`（人读摘要）→ `gui.log`（管理器动作）→ `host.log`（插件隧道）。
 
 ## 语言开关
 

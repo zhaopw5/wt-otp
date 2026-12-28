@@ -47,6 +47,14 @@ internal sealed class PtyRunner : IDisposable
     /// <summary>诊断日志，写 stderr，不影响终端画面。</summary>
     public Action<string>? OnLog { get; set; }
 
+    /// <summary>子进程创建成功后回调（在启动输出/输入泵之前）。</summary>
+    public Action? OnChildStarted { get; set; }
+
+    /// <summary>本轮结束时的事实（诊断用）：两个泵是否在等待时限内结束、是否取到了退出码。</summary>
+    public bool OutputPumpJoined { get; private set; }
+    public bool InputPumpJoined { get; private set; }
+    public bool ExitCodeKnown { get; private set; }
+
     public int Run(string commandLine, int pollMs = 200)
     {
         if (string.IsNullOrWhiteSpace(commandLine))
@@ -84,8 +92,6 @@ internal sealed class PtyRunner : IDisposable
             int hr = Conpty.Create(size, hInRead, hOutWrite, out _hPC);
             if (hr < 0)
                 throw new InvalidOperationException($"CreatePseudoConsole failed (HRESULT 0x{hr:X8})");
-            Debug($"conpty host: {(Conpty.UsingBundled ? "bundled OpenConsole" : "system conhost")}");
-
             // ---- STARTUPINFOEX + PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE ----
             IntPtr listSize = IntPtr.Zero;
             Native.InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref listSize);
@@ -148,6 +154,7 @@ internal sealed class PtyRunner : IDisposable
             hOutWrite = IntPtr.Zero;
 
             _active = this;
+            OnChildStarted?.Invoke();
 
             var outThread = new Thread(OutputPump) { IsBackground = true, Name = "wtop-out" };
             var inThread = new Thread(InputPump) { IsBackground = true, Name = "wtop-in" };
@@ -160,10 +167,10 @@ internal sealed class PtyRunner : IDisposable
             }
 
             // 子进程退了，给输出泵一点时间把最后的画面刷出去。
-            outThread.Join(1500);
-            inThread.Join(500);
+            OutputPumpJoined = outThread.Join(1500);
+            InputPumpJoined = inThread.Join(500);
 
-            Native.GetExitCodeProcess(_hProcess, out var exitCode);
+            ExitCodeKnown = Native.GetExitCodeProcess(_hProcess, out var exitCode);
             return (int)exitCode;
         }
         finally
@@ -186,22 +193,6 @@ internal sealed class PtyRunner : IDisposable
         {
             if (_hInWrite == IntPtr.Zero || data.Length == 0) return;
             bool ok = Native.WriteFile(_hInWrite, data, data.Length, out int written, IntPtr.Zero);
-            Debug($"inject -> child: {data.Length} bytes ok={ok} written={written}");
-        }
-    }
-
-    /// <summary>调试日志：仅当 WTOP_DEBUG_FILE 指向一个文件时写入，平时零开销。</summary>
-    internal static void Debug(string message)
-    {
-        var path = Environment.GetEnvironmentVariable("WTOP_DEBUG_FILE");
-        if (string.IsNullOrEmpty(path)) return;
-        try
-        {
-            File.AppendAllText(path, $"{DateTime.Now:HH:mm:ss.fff} {message}\n");
-        }
-        catch
-        {
-            // 调试日志失败不影响主流程。
         }
     }
 
@@ -213,7 +204,6 @@ internal sealed class PtyRunner : IDisposable
             if (!Native.ReadFile(_hOutRead, buffer, buffer.Length, out int read, IntPtr.Zero) || read <= 0)
                 return;
 
-            Debug($"child -> us: {read} bytes");
 
             try
             {
@@ -240,11 +230,9 @@ internal sealed class PtyRunner : IDisposable
                 //   · 但 stdin 被重定向（脚本、管道）时会立刻 EOF，如果这里关掉句柄，
                 //     验证码注入就会和关闭动作抢跑，导致码写不进去。
                 // 子进程该退出时自然退出，由主线程回收。
-                Debug("stdin EOF");
                 return;
             }
 
-            Debug($"stdin -> child: {read} bytes");
 
             lock (_inputLock)
             {

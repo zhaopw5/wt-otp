@@ -1207,6 +1207,96 @@ internal static class SelfTest
             Check(b2.sess == w2.sess && b2.rej == w2.rej, "⑳ 生产路径 反向逐字节 → 同结果", $"sess={b2.sess} rej={b2.rej}");
         }
 
+
+        Console.WriteLine("[21] 诊断事件（docs/01）：白名单字段 / 会话文件 / 队列降级 / 写失败不阻塞 / 无自由文本");
+        {
+            // 白名单值校验：只允许短枚举 token；带空格/中文/路径/引号 → invalid
+            Check(Diag.Sanitize("password") == "password" && Diag.Sanitize("exit-code-not-255") == "exit-code-not-255", "Diag.Sanitize：枚举 token 原样保留");
+            Check(Diag.Sanitize("C:\\Users\\zpw\\secret.txt") == "invalid" && Diag.Sanitize("远程输出 Permission denied") == "invalid" && Diag.Sanitize("a b") == "invalid", "Diag.Sanitize：路径/中文/空格 → invalid（自由文本进不来）");
+            Check(Diag.IsValidSessionId("s-1a2b3c4d") && !Diag.IsValidSessionId("../x") && !Diag.IsValidSessionId("S-ABCD") && !Diag.IsValidSessionId(""), "IsValidSessionId：仅小写 [a-z0-9-] 4..32");
+
+            // --session-id 全局参数：`--` 之前摘掉并校验；`--` 之后原样保留（属于子命令参数）
+            var sl1 = new List<string> { "--session-id", "s-abcd1234", "ssh", "cern" };
+            Check(Program.ExtractSessionId(sl1) == "s-abcd1234" && string.Join(" ", sl1) == "ssh cern", "--session-id 在子命令前：摘除并返回 id");
+            var sl2 = new List<string> { "ssh", "cern", "--", "echo", "--session-id", "s-abcd9999" };
+            Check(Program.ExtractSessionId(sl2) == null && sl2.Count == 6, "-- 之后的 --session-id 不动（属于远程命令参数）");
+            var sl3 = new List<string> { "--session-id", "BAD ID!", "list" };
+            Check(Program.ExtractSessionId(sl3) == null && string.Join(" ", sl3) == "list", "--session-id 值非法：摘掉并忽略（不会传给 ssh）");
+            var sl4 = new List<string> { "list" };
+            Check(Program.ExtractSessionId(sl4) == null, "没有 --session-id：返回 null");
+
+            // 隔离数据目录写诊断事件
+            var oldHome = Environment.GetEnvironmentVariable("WTOP_HOME");
+            var oldDiag = Environment.GetEnvironmentVariable("WTOP_DIAG");
+            var tmpHome = MakeTempDir("wtop-diagtest-");
+            Environment.SetEnvironmentVariable("WTOP_HOME", tmpHome);
+            Environment.SetEnvironmentVariable("WTOP_DIAG", "1");
+            try
+            {
+                var sid = "s-t3st0001";
+                var marker = "MARKER DIAG 9f3a7c";
+                Diag.Event(sid, 1, DiagEvent.Requested, new DiagFields { Target = "demo", Source = "user", CommandKind = "unknown", Mode = "conpty", Route = "unknown", Trusted = false });
+                Diag.Event(sid, 1, DiagEvent.ChildStarted, new DiagFields { Target = "demo", Source = "process" });
+                Diag.Event(sid, 1, DiagEvent.AuthRequested, new DiagFields { Auth = "password", AuthKind = "password", RequestId = "r1", HopId = "unknown", Source = "auth-request" });
+                Diag.Event(sid, 1, DiagEvent.AuthDeliveryResult, new DiagFields { Auth = "password", AuthKind = "password", RequestId = "r1", HopId = "unknown", Action = "delivered", Source = "auth-request" });
+                Diag.Event(sid, 1, DiagEvent.TransportFault, new DiagFields { Transport = "timeout", Source = "terminal", Trusted = false });
+                Diag.Event(sid, 1, DiagEvent.ChildExited, new DiagFields { ExitCode = 255, Source = "process" });
+                Diag.Event(sid, 1, DiagEvent.PumpEnded, new DiagFields { Pump = "drained", Source = "process" });
+                Diag.Event(sid, 1, DiagEvent.CleanupDone, new DiagFields { Action = "dispose", Pump = "drained", Source = "process" });
+                // 把标记塞进白名单字段 → 必须被 Sanitize 成 invalid，绝不原样落盘
+                Diag.Event(sid, 1, DiagEvent.Requested, new DiagFields { Target = marker, Source = "user", Reason = "C:\\Users\\demo\\" + marker });
+                Diag.Event(sid, 1, DiagEvent.Decision, new DiagFields { Action = "stop", Reason = "exit-code-not-255", RetriesUsed = 0, RetriesLimit = 0, Target = "demo", Source = "process" });
+                Diag.Event(sid, 1, DiagEvent.SessionEnded, new DiagFields { Action = "stop", Reason = "exit-code-not-255", ExitCode = 255, Source = "process" });
+                // 无效 sessionId → 不写
+                Diag.Event("../evil", 1, DiagEvent.Requested, new DiagFields { Target = "x" });
+                var flushOk = Diag.Flush(3000);
+                var file = Path.Combine(tmpHome, "logs", "diag", sid + ".jsonl");
+                Check(flushOk && File.Exists(file), "Diag.Flush 后生成了每会话独立文件 logs\\diag\\<sessionId>.jsonl", $"flush={flushOk} exists={File.Exists(file)}");
+                var lines = File.Exists(file) ? File.ReadAllLines(file) : Array.Empty<string>();
+                Check(lines.Length == 11, "事件行数正确（11 条；无效 sessionId 的那条没写）", $"lines={lines.Length}");
+                bool allJson = true;
+                foreach (var ln in lines)
+                {
+                    try { using var doc = System.Text.Json.JsonDocument.Parse(ln); var r = doc.RootElement; if (r.GetProperty("schema").GetInt32() != 1 || r.GetProperty("sessionId").GetString() != sid || !r.TryGetProperty("elapsedMs", out _) || !r.TryGetProperty("tsUtc", out _)) allJson = false; }
+                    catch { allJson = false; }
+                }
+                Check(allJson, "每行都是合法 JSON：schema=1 / sessionId / elapsedMs / tsUtc 齐备");
+                Check(lines.Any(l => l.Contains("\"event\":\"ChildExited\"") && l.Contains("\"exitCode\":255") && l.Contains("\"source\":\"process\"")), "ChildExited 带 exitCode/source 字段");
+                Check(lines.Any(l => l.Contains("\"event\":\"AuthRequested\"") && l.Contains("\"requestId\":\"r1\"") && l.Contains("\"hopId\":\"unknown\"")), "AuthRequested 带 requestId/hopId（不写提示正文）");
+                var text = string.Join("\n", lines);
+                Check(!text.Contains(marker) && text.Contains("\"invalid\""), "自由文本标记塞进字段 → 落盘变成 invalid（标记不出现）");
+                Check(!text.Contains("C:\\\\Users") && !text.Contains("pw-fake") && !text.Contains("JBSWY3DP"), "诊断文件里没有路径 / 密码 / 种子");
+                Check(lines.Any(l => l.Contains("\"event\":\"SessionEnded\"")) && lines[^1].Contains("SessionEnded"), "SessionEnded 是最后一条");
+
+                // 队列上限：暂停 writer → 灌满 1024 → 后续被丢弃并计数 → 恢复后下一条带 dropped
+                Diag.WorkerPausedForTest = true;
+                for (int i = 0; i < 1030; i++) Diag.Event(sid, 2, DiagEvent.ChildStarted, new DiagFields { Source = "process" });
+                for (int i = 0; i < 20; i++) Diag.Event(sid, 2, DiagEvent.PumpEnded, new DiagFields { Pump = "drained", Source = "process" });
+                Diag.WorkerPausedForTest = false;
+                var flush2 = Diag.Flush(5000);
+                Diag.Event(sid, 2, DiagEvent.Decision, new DiagFields { Action = "stop", Reason = "queue-drain-test", Source = "process" });
+                Diag.Flush(3000);
+                var lines2 = File.ReadAllLines(file);
+                Check(flush2 && lines2.Length > 11 && lines2.Length < 11 + 1030 + 20 + 5, "队列满 → 丢弃而不是无限堆积（行数明显少于灌入数）", $"lines={lines2.Length}");
+                Check(lines2.Any(l => l.Contains("\"dropped\":")), "丢弃计数带在后续事件上（dropped=N）");
+
+                // 写不进去（WTOP_HOME 指向一个文件下的子路径）→ 不抛、不阻塞；Flush 超时返回 false 也不影响主流程
+                Environment.SetEnvironmentVariable("WTOP_HOME", Path.Combine(tmpHome, "blocker.txt", "sub"));
+                File.WriteAllText(Path.Combine(tmpHome, "blocker.txt"), "x");
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                Diag.Event(sid, 3, DiagEvent.ChildStarted, new DiagFields { Source = "process" });
+                var flush3 = Diag.Flush(800);
+                sw.Stop();
+                Check(sw.ElapsedMilliseconds < 3000, "写日志失败/慢时 Event+Flush 不阻塞主流程（有超时）", $"elapsed={sw.ElapsedMilliseconds}ms flush={flush3}");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("WTOP_HOME", oldHome);
+                Environment.SetEnvironmentVariable("WTOP_DIAG", oldDiag);
+                try { if (Directory.Exists(tmpHome)) Directory.Delete(tmpHome, true); } catch { }
+            }
+        }
+
         Console.WriteLine();
         if (failed == 0)
         {
@@ -1233,7 +1323,7 @@ internal sealed class FlowRig
     {
         Clock = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
         Flow = new LoginFlow(profile, () => Clock);
-        Injector = new AutoFillInjector(Flow, profile.Password, makeOtp ?? (_ => "246810"), Log.Mask(profile.Secret),
+        Injector = new AutoFillInjector(Flow, profile.Password, makeOtp ?? (_ => "246810"),
             write: b => WritesRaw.Add(b),
             info: m => Logs.Add("I " + m), warn: m => Logs.Add("W " + m), error: m => Logs.Add("E " + m));
     }
