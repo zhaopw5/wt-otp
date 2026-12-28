@@ -154,6 +154,21 @@ public static class ProfileStore
 
     public static bool Exists(string name) => File.Exists(PathFor(name));
 
+    /// <summary>
+    /// 档案密文文件的 SHA-256 指纹（docs/02 的临时 conservative revision；08 再换正式 revision）。
+    /// 重试前重读比较（只在本地内存比较，不落盘）；文件不存在/读不了 → null。
+    /// </summary>
+    public static string? Fingerprint(string name)
+    {
+        try
+        {
+            var path = PathFor(name);
+            if (!File.Exists(path)) return null;
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+        }
+        catch { return null; }
+    }
+
     public static void Save(Profile profile)
     {
         Directory.CreateDirectory(ProfilesDir);

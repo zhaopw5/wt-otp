@@ -55,6 +55,9 @@ internal sealed class PtyRunner : IDisposable
     public bool InputPumpJoined { get; private set; }
     public bool ExitCodeKnown { get; private set; }
 
+    /// <summary>本轮用户是否手动输入过（控制台读到字节并转给了子进程）。</summary>
+    public bool UserInputSeen { get; private set; }
+
     public int Run(string commandLine, int pollMs = 200)
     {
         if (string.IsNullOrWhiteSpace(commandLine))
@@ -248,6 +251,7 @@ internal sealed class PtyRunner : IDisposable
                     return;
                 }
                 Native.WriteFile(_hInWrite, buffer, read, out _, IntPtr.Zero);
+                UserInputSeen = true;
             }
         }
     }

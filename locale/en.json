@@ -89,5 +89,12 @@
   "gui.err.name": "Name may contain only letters, digits, '-' and '_'.",
   "gui.err.secret": "Not a valid Base32 secret: {0}",
   "gui.err.saveFailed": "Failed to save the profile: {0}\n(The profile was not modified. Logs are in the logs\\ folder of the data directory (gui.log).)",
-  "gui.err.badUri": "Cannot parse the otpauth URI: {0}\nCheck that the paste is complete; or clear this field and put the key into \"Secret (Base32)\" instead."
+  "gui.err.badUri": "Cannot parse the otpauth URI: {0}\nCheck that the paste is complete; or clear this field and put the key into \"Secret (Base32)\" instead.",
+  "stop.credentials": "Stopped · manual authentication required (credentials were requested/sent this round and login was not confirmed; no automatic retry)",
+  "stop.unknown": "Stopped · cause unknown (only exit 255; no success evidence this round)",
+  "stop.limit": "Stopped · retry limit reached ({0}/{1} extra starts used)",
+  "stop.profile": "Stopped · profile changed or unreadable; retry manually",
+  "stop.cleanup": "Stopped · local cleanup not confirmed; not reconnecting",
+  "stop.manual": "Stopped · manual retry required",
+  "stop.hint": ". Used {0}/{1}. Manual retry: run wtop ssh {2}"
 }

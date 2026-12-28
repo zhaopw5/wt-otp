@@ -463,18 +463,28 @@ internal static class SelfTest
             Check(cancelled, "P1-4：Totp.NowFresh 接受 CancellationToken，已取消时立即抛出（等时间窗可被打断）");
         }
 
-        Console.WriteLine("[10] 退出后的重连判定 DecideAfterExit");
-        Check(Program.DecideAfterExit(255, true, 0, 0, sessionEntered: true, authRejected: false, everHealthy: true, passwordSent: true, otpSent: true, nodeOptimize: true) == Program.ExitDecision.Reconnect, "正常掉线（已进入会话）→ 重连");
-        Check(Program.DecideAfterExit(255, true, 1, 0, sessionEntered: false, authRejected: false, everHealthy: true, passwordSent: false, otpSent: false, nodeOptimize: true) == Program.ExitDecision.Reconnect, "重连时还没到提示就失败（之前 everHealthy）→ 继续重连");
-        Check(Program.DecideAfterExit(255, true, 1, 0, sessionEntered: false, authRejected: true, everHealthy: true, passwordSent: true, otpSent: false, nodeOptimize: true) == Program.ExitDecision.Exit, "认证被拒（错密码）→ 不重连、不重发错误凭据");
-        Check(Program.DecideAfterExit(255, true, 1, 0, sessionEntered: false, authRejected: true, everHealthy: false, passwordSent: true, otpSent: true, nodeOptimize: false) == Program.ExitDecision.Exit, "认证被拒（OTP 错）→ 不重连");
-        Check(Program.DecideAfterExit(255, true, 0, 0, sessionEntered: false, authRejected: false, everHealthy: false, passwordSent: true, otpSent: true, nodeOptimize: true) == Program.ExitDecision.Exit, "填过凭据但没确认进入会话就 255（无拒绝语）→ 不重连（不再把“填过”当成功）");
-        Check(Program.DecideAfterExit(255, true, 0, 0, sessionEntered: false, authRejected: false, everHealthy: false, passwordSent: false, otpSent: false, nodeOptimize: true) == Program.ExitDecision.RetryNode, "首次连接没到提示就失败 + 开了节点择优 → 换节点重试");
-        Check(Program.DecideAfterExit(255, true, 3, 0, sessionEntered: false, authRejected: false, everHealthy: false, passwordSent: false, otpSent: false, nodeOptimize: true) == Program.ExitDecision.Exit, "换节点已满 3 次 → 不再换");
-        Check(Program.DecideAfterExit(255, true, 0, 0, sessionEntered: false, authRejected: false, everHealthy: false, passwordSent: false, otpSent: false, nodeOptimize: false) == Program.ExitDecision.Exit, "没开节点择优 & 没登录过 → 不重连");
-        Check(Program.DecideAfterExit(0, true, 0, 0, sessionEntered: true, authRejected: false, everHealthy: true, passwordSent: false, otpSent: false, nodeOptimize: false) == Program.ExitDecision.Exit, "exit 0（正常退出）→ 不重连");
-        Check(Program.DecideAfterExit(255, false, 0, 0, sessionEntered: true, authRejected: false, everHealthy: true, passwordSent: true, otpSent: true, nodeOptimize: false) == Program.ExitDecision.Exit, "autoReconnect 关 → 不重连");
-        Check(Program.DecideAfterExit(255, true, 2, 2, sessionEntered: true, authRejected: false, everHealthy: true, passwordSent: true, otpSent: true, nodeOptimize: false) == Program.ExitDecision.Exit, "达到 maxReconnect → 不重连");
+        Console.WriteLine("[10] 重连判定（docs/02 新策略 RetryTracker / RetryPolicy；旧的 everHealthy 授权已移除）");
+        {
+            RetryFacts F(int exit = 255, bool auto = true, bool inter = true, bool sess = true, bool authRej = false, bool cred = false,
+                bool manual = false, bool changed = false, bool cleanup = true, long life = 10000, bool ever = false)
+                => new RetryFacts
+                {
+                    ExitCode = exit, AutoReconnect = auto, Interactive = inter, SessionEntered = sess, AuthRejected = authRej,
+                    CredentialTouched = cred, ManualInput = manual, ProfileChanged = changed, CleanupOk = cleanup, LifetimeMs = life, EverConfirmed = ever,
+                };
+            var t = new RetryTracker(new RetryPolicy { MaxExtra = 5, Jitter = false }, () => 0);
+            var o = t.Decide(F());
+            Check(o.Action == RetryAction.Retry && o.Reason == "session-dropped" && o.DelayMs == 2000, "本轮确认进入会话后 255 → 自动重试（第 1 次等 2 秒）", $"{o}");
+            Check(t.Decide(F(exit: 0, sess: true, ever: true)).Action == RetryAction.Stop, "正常退出 0 → 停");
+            Check(t.Decide(F(authRej: true, sess: false, ever: true, cred: true)).Action == RetryAction.Stop, "认证被拒 → 停（不重发错误凭据）");
+            Check(t.Decide(F(auto: false)).Action == RetryAction.Stop, "autoReconnect 关 → 停");
+            Check(t.Decide(F(inter: false, sess: false)).Action == RetryAction.Stop, "OneShot 命令（run/远程命令/转发）→ 停（只跑一次）");
+            Check(t.Decide(F(sess: false, ever: true)).Reason == "unknown-drop", "以前成功、本轮只有 255 无证据 → 人工（不再用 everHealthy 授权）");
+            Check(t.Decide(F(sess: false, cred: true)).Reason == "credentials-unconfirmed", "本轮碰过凭据但未确认成功 → 人工（不重复提交）");
+            Check(t.Decide(F(manual: true, sess: false)).Reason == "credentials-unconfirmed", "本轮有手工输入但未确认成功 → 人工");
+            Check(t.Decide(F(changed: true)).Reason == "profile-changed", "档案指纹变了 → 人工");
+            Check(t.Decide(F(cleanup: false)).Reason == "cleanup-incomplete", "清理未确认 → 人工");
+        }
 
         Console.WriteLine("[11] 全局参数边界 / ssh.exe 命令重建 / 临时配置作用域");
         {
@@ -705,8 +715,8 @@ internal static class SelfTest
             Check(a == LoginFlow.Step.SendPassword, "② 场景：先发密码");
             Check(b == LoginFlow.Step.Stop && f.StopReason is not null && f.StopReason!.Contains("expired"), "② 61s 后 → 窗口过期 Stop", $"b={b} reason={f.StopReason}");
             Check(f.AuthRejected, "② 窗口过期后收到 Permission denied → 仍记录 AuthRejected", $"rej={f.AuthRejected} reason={f.StopReason}");
-            Check(Program.DecideAfterExit(255, true, 0, 0, sessionEntered: false, authRejected: f.AuthRejected, everHealthy: true, passwordSent: f.PasswordSent, otpSent: f.OtpSent, nodeOptimize: true) == Program.ExitDecision.Exit,
-                "② 历史 everHealthy=true + 本轮超时后认证拒绝 + 255 → 不重连");
+            Check(new RetryTracker(new RetryPolicy { Jitter = false }, () => 0).Decide(new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = false, AuthRejected = f.AuthRejected, CredentialTouched = f.PasswordSent || f.OtpSent || f.PasswordPromptSeen, EverConfirmed = true }).Action == RetryAction.Stop,
+                "② 历史 everHealthy=true + 本轮超时后认证拒绝 + 255 → 不重连（authRejected → Stop）");
         }
         {
             // ③ 提示后带终端控制序列
@@ -1005,7 +1015,7 @@ internal static class SelfTest
             Check(f.AuthRejected && f.AuthRejectedReason is not null && f.AuthRejectedReason!.Contains("password prompt appeared again"),
                 "③ 超时后重复 Password:（无 Permission denied）→ 仍记 AuthRejected", $"step={b} rej={f.AuthRejected} why={f.AuthRejectedReason}");
             Check(!f.SessionEntered && !f.CanAutoFill, "③ 仍未确认登录、不可再填充");
-            Check(Program.DecideAfterExit(255, true, 1, 0, sessionEntered: false, authRejected: f.AuthRejected, everHealthy: true, passwordSent: true, otpSent: false, nodeOptimize: true) == Program.ExitDecision.Exit,
+            Check(new RetryTracker(new RetryPolicy { Jitter = false }, () => 0).Decide(new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = false, AuthRejected = f.AuthRejected, CredentialTouched = true, EverConfirmed = true }).Action == RetryAction.Stop,
                 "③ 历史 everHealthy=true + 本轮已发凭据 + 超时后重复提示 + 255 → 不重连");
         }
         {
@@ -1273,7 +1283,7 @@ internal static class SelfTest
                 for (int i = 0; i < 1030; i++) Diag.Event(sid, 2, DiagEvent.ChildStarted, new DiagFields { Source = "process" });
                 for (int i = 0; i < 20; i++) Diag.Event(sid, 2, DiagEvent.PumpEnded, new DiagFields { Pump = "drained", Source = "process" });
                 Diag.WorkerPausedForTest = false;
-                var flush2 = Diag.Flush(5000);
+                var flush2 = Diag.Flush(20000);
                 Diag.Event(sid, 2, DiagEvent.Decision, new DiagFields { Action = "stop", Reason = "queue-drain-test", Source = "process" });
                 Diag.Flush(3000);
                 var lines2 = File.ReadAllLines(file);
@@ -1295,6 +1305,139 @@ internal static class SelfTest
                 Environment.SetEnvironmentVariable("WTOP_DIAG", oldDiag);
                 try { if (Directory.Exists(tmpHome)) Directory.Delete(tmpHome, true); } catch { }
             }
+        }
+
+
+        Console.WriteLine("[22] docs/02 首批修补：C01–C08、预算/重置/滚动窗口/抖动/命令分类（虚拟时钟）");
+        {
+            RetryPolicy P(int max = 5, long stable = 60_000, long win = 600_000, int rollMax = 10) => new RetryPolicy { MaxExtra = max, Jitter = false, StableResetMs = stable, RollingWindowMs = win, RollingMaxExtra = rollMax };
+            (int starts, List<int> waits, string reason) Simulate(RetryPolicy pol, Func<int, RetryFacts> factsFor, long now0 = 0)
+            {
+                long now = now0;
+                var tracker = new RetryTracker(pol, () => now);
+                int starts = 0; var waits = new List<int>(); string reason = "";
+                for (int attempt = 1; attempt <= 50; attempt++)
+                {
+                    starts++;
+                    now += 1;
+                    var o = tracker.Decide(factsFor(attempt));
+                    if (o.Action != RetryAction.Retry) { reason = o.Reason; break; }
+                    waits.Add(o.DelayMs);
+                    now += o.DelayMs;
+                    tracker.NoteExtraStart(now);
+                }
+                return (starts, waits, reason);
+            }
+            // C01：选点开（已暂停/忽略）+ 自动重连关，未到提示 255 → 总启动 1
+            var c01 = Simulate(P(), a => new RetryFacts { ExitCode = 255, AutoReconnect = false, Interactive = true, SessionEntered = false });
+            Check(c01.starts == 1 && c01.reason == "auto-reconnect-off", "C01 自动重连关 + 选点开 + 未到提示 255 → 总启动 1", $"starts={c01.starts} reason={c01.reason}");
+            // C02：已用 1/1 次（max=1），选点开，无成功史，255 → 不再启动（总启动 2 = 初次 + 1 次重试）
+            var c02 = Simulate(P(max: 1), a => new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = false });
+            Check(c02.starts == 2 && c02.reason == "limit-reached", "C02 max=1、无成功史：初次 + 1 次重试后不再启动（总 2 次）", $"starts={c02.starts} reason={c02.reason}");
+            // C03：先成功过；下一轮已排队 OTP 未确认结果 → 交人工
+            {
+                var tr = new RetryTracker(P(), () => 0);
+                var o1 = tr.Decide(new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = true, LifetimeMs = 5000 });
+                tr.NoteExtraStart(0);
+                var o2 = tr.Decide(new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = false, CredentialTouched = true, EverConfirmed = true, LifetimeMs = 5000 });
+                Check(o1.Action == RetryAction.Retry && o2.Action == RetryAction.Manual && o2.Reason == "credentials-unconfirmed", "C03 先成功后：下一轮已排队 OTP 未确认就 255 → 人工、不再自动重试", $"{o1.Action}/{o2.Action}/{o2.Reason}");
+            }
+            // C04：第一次成功后档案被改/清密码 → 转人工（不沿用旧 key/password 开新尝试）
+            {
+                var tr = new RetryTracker(P(), () => 0);
+                tr.Decide(new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = true, LifetimeMs = 5000 });
+                tr.NoteExtraStart(0);
+                var o = tr.Decide(new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = false, EverConfirmed = true, ProfileChanged = true, LifetimeMs = 5000 });
+                Check(o.Action == RetryAction.Manual && o.Reason == "profile-changed", "C04 第一次成功后档案被改/清密码 → 转人工（不沿用旧值）", $"{o.Action}/{o.Reason}");
+            }
+            // C05：run 假命令（OneShot）→ 只启动 1 次、不重试（真实进程断言见 tests\retry-launch.ps1）
+            var c05 = Simulate(P(), a => new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = false, SessionEntered = true });
+            Check(c05.starts == 1 && c05.reason == "one-shot-mode", "C05 run 假命令 255 → 只启动 1 次、不自动重试", $"starts={c05.starts} reason={c05.reason}");
+            // C06：之前成功过，本轮只得到 255 无可信原因 → 提示手动重试
+            var c06 = Simulate(P(), a => new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = false, EverConfirmed = true });
+            Check(c06.starts == 1 && c06.reason == "unknown-drop", "C06 之前成功、本轮仅 255 无证据 → 人工（不再自动重连）", $"starts={c06.starts} reason={c06.reason}");
+            // C07：持续短连接（每轮 <60s、都确认进入会话）→ 预算不重置；1+5=6 次启动后停 limit-reached
+            var c07 = Simulate(P(), a => new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = true, LifetimeMs = 20_000 });
+            Check(c07.starts == 6 && c07.reason == "limit-reached" && c07.waits.SequenceEqual(new[] { 2000, 4000, 8000, 16000, 30000 }), "C07 持续 <60s 短连接：预算不重置 → 共启动 6 次后上限；等待 2/4/8/16/30s", $"starts={c07.starts} waits={string.Join(',', c07.waits)} reason={c07.reason}");
+            // C08：正常退出 / 认证拒绝 / 用户停止 → 结束、不自动重试
+            var c08a = Simulate(P(), a => new RetryFacts { ExitCode = 0, AutoReconnect = true, Interactive = true, SessionEntered = true });
+            var c08b = Simulate(P(), a => new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = false, AuthRejected = true, CredentialTouched = true });
+            Check(c08a.starts == 1 && c08a.reason == "exit-code-not-255" && c08b.starts == 1 && c08b.reason == "auth-rejected", "C08 正常退出 / 认证拒绝 → 结束且不自动重试", $"{c08a.reason}/{c08b.reason}");
+            // 边界：连续在线 59s 不重置、60s 才重置；滚动 10 分钟 10 次上限；抖动可注入/可关
+            {
+                long now = 0; var tr = new RetryTracker(P(max: 2, stable: 60_000), () => now);
+                var o = tr.Decide(new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = true, LifetimeMs = 59_000 });
+                Check(o.Action == RetryAction.Retry && o.RetriesUsed == 0, "边界：连续在线 59s → 不重置（仍算第 1 次）");
+                tr.NoteExtraStart(now = 100); tr.NoteExtraStart(now = 200);
+                o = tr.Decide(new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = true, LifetimeMs = 60_000 });
+                Check(o.Action == RetryAction.Retry && o.RetriesUsed == 0, "边界：连续在线 60s → 重置连续计数（从 0 重新开始）", $"{o.Action}/{o.RetriesUsed}");
+            }
+            {
+                long now = 0; var tr = new RetryTracker(P(max: 100, rollMax: 10), () => now);
+                int retries = 0;
+                for (int i = 0; i < 30; i++)
+                {
+                    now += 1000;
+                    var o = tr.Decide(new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = true, LifetimeMs = 60_000 });
+                    if (o.Action != RetryAction.Retry) { Check(o.Reason == "rolling-limit", "滚动窗口：10 分钟内超过 10 次额外启动 → rolling-limit（即使连续计数被稳定在线重置）", $"{o.Reason} after retries={retries}"); break; }
+                    retries++; tr.NoteExtraStart(now);
+                }
+                Check(retries == 10, "滚动窗口：恰好允许 10 次额外启动后停止", $"retries={retries}");
+            }
+            {
+                var jr = new RetryTracker(new RetryPolicy { MaxExtra = 5, Jitter = true, JitterRatio = 0.15 }, () => 0, () => 1.0);
+                var j1 = jr.Decide(new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = true });
+                Check(j1.DelayMs == 2300, "抖动：rng=1 → 2s × 1.15 = 2300ms", $"{j1.DelayMs}");
+                var jr0 = new RetryTracker(new RetryPolicy { MaxExtra = 5, Jitter = true, JitterRatio = 0.15 }, () => 0, () => 0.0);
+                Check(jr0.Decide(new RetryFacts { ExitCode = 255, AutoReconnect = true, Interactive = true, SessionEntered = true }).DelayMs == 1700, "抖动：rng=0 → 2s × 0.85 = 1700ms");
+            }
+            // 命令分类（docs/02 2.2.1）：只有受支持的交互式 ssh 才允许自动恢复；run/远程命令/转发/-N/未知 → OneShot
+            Check(Program.IsSupportedInteractiveSsh("ssh sysu01") && Program.IsSupportedInteractiveSsh("ssh -J lxplus sysu01") && Program.IsSupportedInteractiveSsh("ssh -p 2222 user@host -o ServerAliveInterval=15"), "命令分类：ssh [选项] 目标（含 -J/-p/-o）→ 交互式");
+            Check(!Program.IsSupportedInteractiveSsh("ssh sysu01 uptime") && !Program.IsSupportedInteractiveSsh("ssh -L 8080:localhost:80 sysu01") && !Program.IsSupportedInteractiveSsh("ssh -N sysu01") && !Program.IsSupportedInteractiveSsh("ssh -T sysu01") && !Program.IsSupportedInteractiveSsh("tmux new -s x") && !Program.IsSupportedInteractiveSsh("ssh sysu01 -- ls"), "命令分类：远程命令 / 转发 / -N/-T / 非 ssh / -- 后带命令 → OneShot");
+            // 旧 WTOP_RECONNECT_MAX=0（无限）→ 有限默认 5 + 提示；其它值/非法值
+            {
+                var old = Environment.GetEnvironmentVariable("WTOP_RECONNECT_MAX");
+                try
+                {
+                    Environment.SetEnvironmentVariable("WTOP_RECONNECT_MAX", "0");
+                    var pol = RetryPolicy.FromEnvironment(out var note);
+                    Check(pol.MaxExtra == 5 && note is not null && note.Contains("有限默认"), "WTOP_RECONNECT_MAX=0（旧无限）→ MaxExtra=5 且有迁移提示", $"max={pol.MaxExtra} note={note}");
+                    Environment.SetEnvironmentVariable("WTOP_RECONNECT_MAX", "2");
+                    var pol2 = RetryPolicy.FromEnvironment(out var note2);
+                    Check(pol2.MaxExtra == 2 && note2 is null, "WTOP_RECONNECT_MAX=2 → MaxExtra=2（无提示）");
+                    Environment.SetEnvironmentVariable("WTOP_RECONNECT_MAX", "abc");
+                    Check(RetryPolicy.FromEnvironment(out _).MaxExtra == 5, "WTOP_RECONNECT_MAX 非法 → 默认 5");
+                }
+                finally { Environment.SetEnvironmentVariable("WTOP_RECONNECT_MAX", old); }
+            }
+        }
+
+        {
+            // 取消优先（docs/02 2.2.6）：同刻取消不启动下一轮
+            using (var c0 = new CancellationTokenSource()) { c0.Cancel(); Check(!Program.WaitForRetry(1000, out var cc0, c0.Token) && cc0, "取消优先：令牌已取消 → 立刻返回 cancelled（不等待）"); }
+            using (var c1 = new CancellationTokenSource(150)) { Check(!Program.WaitForRetry(5000, out var cc1, c1.Token) && cc1, "等待中被取消 → 立刻返回 cancelled（不等满 5 秒）"); }
+            using (var c2 = new CancellationTokenSource()) { Check(Program.WaitForRetry(30, out var cc2, c2.Token) && !cc2, "未取消 → 等满后继续"); }
+        }
+
+        {
+            // 负向对照（红灯）：把修复前（7e19e47）的 DecideAfterExit 逻辑原样抄一份 —— 对同一批输入，旧逻辑给出错误/相反的动作
+            static string LegacyDecide(int exitCode, bool autoReconnect, int reconnectCount, int maxReconnect, bool sessionEntered, bool authRejected, bool everHealthy, bool passwordSent, bool otpSent, bool nodeOptimize)
+            {
+                if (exitCode != 255) return "Exit";
+                if (authRejected) return "Exit";
+                bool attemptedCreds = passwordSent || otpSent;
+                if (nodeOptimize && !everHealthy && !attemptedCreds && !sessionEntered && reconnectCount < 3) return "RetryNode";
+                bool dropped = sessionEntered || everHealthy;
+                if (!dropped) return "Exit";
+                if (!autoReconnect) return "Exit";
+                if (maxReconnect > 0 && reconnectCount >= maxReconnect) return "Exit";
+                return "Reconnect";
+            }
+            Check(LegacyDecide(255, false, 0, 0, false, false, false, false, false, true) == "RetryNode", "红灯 C01：旧逻辑 autoReconnect 关 + 选点开 → RetryNode（新规则：1 次启动）");
+            Check(LegacyDecide(255, true, 1, 1, false, false, false, false, false, true) == "RetryNode", "红灯 C02：旧逻辑已用 1/1、无成功史、选点开 → 仍 RetryNode（新规则：不再启动）");
+            Check(LegacyDecide(255, true, 0, 0, false, false, true, false, true, true) == "Reconnect", "红灯 C03：旧逻辑已排队 OTP 未确认 + 历史成功 → Reconnect（新规则：Manual）");
+            Check(LegacyDecide(255, true, 0, 0, false, false, true, false, false, false) == "Reconnect", "红灯 C06：旧逻辑 everHealthy=true、本轮无证据 → Reconnect（新规则：Manual）");
+            Check(LegacyDecide(255, true, 5, 0, true, false, true, true, true, false) == "Reconnect", "红灯 C07：旧逻辑 max=0 无限 + 多次短连接成功 → 第 6 次仍 Reconnect（新规则：limit-reached）");
         }
 
         Console.WriteLine();

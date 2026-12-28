@@ -415,81 +415,44 @@ wtop --lang zh list      # 只影响本次调用
 `otp inject cancelled / otp inject skipped: …`、`exit: authentication rejected (…) -> no auto-reconnect`。
 `wtop selftest` 的 [9]/[9b]/[10]–[17] 覆盖这些场景（状态机、发送集成、控制序列、整块/分块一致）。
 
-## 防断连
+## 防断连与自动重连（docs/02 起）
 
-SSH 空闲连接容易被中间 NAT/防火墙悄悄清掉（CERN 的 lxplus 用户也常遇到），所以工具加了两层防护：
+SSH 空闲连接容易被中间 NAT/防火墙清掉。docs/02「首批修补」把重连改成**可核实、有限、可取消**，同时改了两处旧行为：
 
-1. **自动保活**：如果连接命令是 `ssh ...`，工具会自动补上
+1. **保活**（docs/02 未改；docs/04 会改成默认继承 OpenSSH 配置）：连接命令是 `ssh ...` 时仍自动补
    `-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=60`
-   （15 秒一次探测，连续 3 次无响应才判定断线；对齐 Android SSHproxy 里 JSch 的 15s/3 设置）。命令里自己写了 `ServerAliveInterval` 就不动；
-   不是 ssh 命令也不动。**`ConnectTimeout=60`**：给「TCP 连接 + 初始握手」的宽限。注意 **`ProxyJump`（`sysu01` → `lxplus`）时，ssh 的 ConnectTimeout 也限制 “banner 交换”等待，而这段等待里包含跳板机 lxplus 的整段认证（密码 + 2FA）** —— 实测成功时跑到密码提示就要 2.4~13 秒（2026-12-17 16:26 那次 13.1 秒就差点被 15 秒掐死）；17:22 断线后跳板稍慢，6 次重连全在 15 秒被掐死（`Connection timed out during banner exchange`，每次换的节点都不同——不是节点问题）。所以放宽到 60 秒。日志里出现 banner 超时会额外打一行 `hint:`。
-   `wtop selftest` 里有对应测试。
-2. **断线自动重连**：ssh 因连接丢失退出（退出码 255）时，等几秒自动重新登录（1s、2s、4s…最多 30s 退避），
-   重连后密码/验证码照旧自动填，回到同一个会话。屏幕上会打一行
-   `[wtop] 连接断开，N 秒后自动重连（第 N 次）；按 Ctrl+C 可取消。`
+   （命令里已写 `ServerAliveInterval` 就不动；不是 ssh 命令不动）。
+2. **自动重连（新规则：`RetryPolicy` / `RetryTracker`，临时「保守模式」）** —— 只对**明确受支持的交互式 ssh 档案**生效
+   （`wtop ssh <档案>`：命令是 `ssh …` 且没有远程命令/转发/`-N`/`-T`/`-n`/`-f`）；`wtop run …`、带远程命令、转发、未知命令
+   一律 **OneShot**：只跑一次、不代填、不自动重试。规则（首个命中即止）：
+   - `exit != 255` / 认证被拒 → **停**（不自动重试）；
+   - 非受支持的交互式档案（OneShot）→ **停**（只跑一次）；
+   - `profile.AutoReconnect=false` 或 `WTOP_RECONNECT=0` → **停**（统一停止开关）；
+   - **清理未确认**（旧进程/输出泵/输入泵没有确认结束）→ **交人工**（`cleanup-incomplete`）。**当前 ConPTY 后端就是这样**：
+     旧实现里输出泵在伪控制台关闭之前 `Join(1500)` 会超时、输入泵还阻塞在控制台读 → 实机上 255 之后一律 `cleanup-incomplete`
+     转人工（**暂时只能手动恢复**，docs/02 允许的能力限制；05 重做终端生命周期后才启用预算内自动重试）。
+     策略层的重试/预算逻辑已实现并有虚拟时钟测试；
+   - 档案指纹变了 / 不可读 → **交人工**（`ProfileStore.Fingerprint` = 档案密文 SHA-256，临时保守版 revision；重试前重读比较，变了转人工；
+     每次重试都**重新读档案**，新尝试不沿用旧密码/旧种子）；
+   - 本轮**碰过凭据**（提示出现 / 已发 / 已排队）或**手工输入过**、但本轮没确认进入会话 → **交人工**（不重复提交）；
+   - 之前成功过、本轮只有 255 没有成功证据 → **交人工**（`unknown-drop`；**不再用 `everHealthy` 授权重试**）；
+   - 预算（默认）：每连续故障期最多 **5 次**额外启动（初次不算）、等待 **2/4/8/16/30 秒**、默认 ±15% 抖动（`WTOP_RETRY_JITTER=0` 关）、
+     **连续在线 ≥60 秒**才重置连续计数（<60s 短连接不重置）、滚动 **10 分钟**最多 10 次额外启动；超限 → 交人工（显示已用/上限）；
+   - `WTOP_RECONNECT_MAX=N` 调额外启动上限（默认 5）；**`WTOP_RECONNECT_MAX=0` 是旧的「无限」→ 现在按有限默认 5 并提示
+     「原无限已改为有限默认」**（关闭自动重连请用 `WTOP_RECONNECT=0`）。
+   - 等待可取消：`Ctrl+C` 立刻取消（取消与等待结束同刻 → 取消优先，绝不再启动下一轮）；取消返回 130。
+   - 提示（中/英，`locale\*.json` 的 `stop.*`）：`已停止 · 需要手动认证` / `已停止 · 原因未确认` / `已停止 · 已达上限（已用 N/M 次）` /
+     `已停止 · 档案已变更或不可读` / `已停止 · 本地清理未确认完成`，都附「已用 N/M 次。手动重试：重新运行 wtop ssh <档案>」。
+   - 退出码：返回最后一次子进程的退出码（用户取消除外：130）。
+3. **断线取证**：不再记 ssh 报错原文、不再记 `probe at disconnect`（硬编码 lxplus:22 / baidu:80 的 TCP 探测已删）；
+   改为诊断事件 `TransportFault` 类别（`timeout/reset/closed/refused/unreachable/brokenpipe/unknown`，只记类别）。
 
-   - 判定“掉线”只看**确认进入过会话**：`sessionEntered`（看到 `Last login` / shell 提示符 / 凭据后没被拒的兜底）
-     或之前某场已确认过（`everHealthy`）。只“填过密码 / 验证码”不算登录成功；
-   - 只要这个 wtop 会话**曾经登录成功过**（`everHealthy`），后续重连尝试即使因为网络还没恢复、
-     根本没走到输提示那一步（`sessionEntered=False authRejected=False` 但退出码 255），
-     也会按 1→2→4→8→16→30 秒退避**继续重试**，直到网络恢复；
-   - **认证被拒**（`authRejected=True`，含“提示重复出现”）→ 不重连：退出并提示「认证被拒绝…请检查密码或密钥」；
-   - 从没成功登录过的失败（密码错 / 登录中途退出 / 正常 exit / `autoReconnect` 关 / 到 `maxReconnect`）不算掉线，不重连。
-   正常退出请用 `exit` / `Ctrl+D`；`~.` 主动断开 ssh（本机实测退出码 -1，不会触发重连）。
+- 开关：编辑器「断线自动重连」复选框（`AutoReconnect`，默认开）；`WTOP_RECONNECT=0` 总停止；`WTOP_RECONNECT_MAX=N`；`WTOP_RETRY_JITTER=0`。
 
-3. **断线取证（写进 `logs\wtop.log`）**：
-   - `ssh: …` —— ssh 自己打出来的报错行原样记下来（`client_loop: send disconnect: Connection reset`、
-     `ssh_dispatch_run_fatal: Connection to 188.184.119.24 port 22: Connection timed out`、
-     `Connection closed by UNKNOWN port 65535` 等），能看出是“被重置”还是“无响应超时”；
-   - `probe at disconnect: lxplus.cern.ch:22=ok/fail/err www.baidu.com:80=…` —— 断线瞬间后台探一下
-     CERN 与外网对照，区分「本机外网断了」还是「只有 CERN 不通」；
-   - `child exited … sessionEntered=… authRejected=… passwordSent=… otpSent=… session=1m49s lastOutput=12s ago everHealthy=True stop=…` ——
-     这一场活了多久、最后有输出是多久前（判断是不是空闲被掐）、自动填充走到了哪一步；
-   - `disconnected (code=255) sessionEntered=… authRejected=… everHealthy=… -> reconnect #N in Xs (max=…)` /
-     `exit: not reconnecting (…)` / `exit: authentication rejected (…) -> no auto-reconnect`。
+## 节点择优（`NodeOptimize`）—— docs/02 起已暂停
 
-- 开关：编辑器里「高级（可选）」下的「断线自动重连」复选框（档案字段 `AutoReconnect`，默认开）；
-  临时禁用可用环境变量 `WTOP_RECONNECT=0`；`WTOP_RECONNECT_MAX=N` 限制最多重连 N 次（测试用）。
-- 想连"会话里的进程"也一起保住，请在远端用 `tmux`/`screen`（CERN 的 lxplus 可在 `screen` 里跑 `pscreen`）。
-
-## 实验开关：lxplus 多节点择优 / 重连换节点（`NodeOptimize`）
-
-`lxplus.cern.ch` 一个域名对应十几个登录节点（实测 15 个 IPv4）。默认 ssh 只是按 DNS 顺序挑一个，不测速，
-掉线重连也还是同一个解析结果。打开这个实验开关后（编辑框「高级（可选）」里的
-「实验：lxplus 多节点择优（连延迟最低的节点）+ 掉线换节点重连（仅 ssh 命令）」，档案字段 `NodeOptimize`；
-环境变量 `WTOP_NODE_OPTIMIZE=1/0` 可强制开/关，CLI 测试用）：
-
-1. **找节点**：对 ssh 命令跑 `ssh -G <目标>`（只读本地配置）——
-   - 有 `ProxyJump`（`sysu01` → `lxplus`）→ 对**跳板机**的域名做 DNS，取全部 IPv4 候选；
-   - 没有 `ProxyJump`（`cern` → `ssh pezhao@lxplus.cern.ch`）→ 对目标域名做 DNS。
-2. **探速**：并行对每个候选做「TCP 连接 :22 + 等 SSH banner」探测（各 1.5 秒超时），按总耗时升序排。
-   这一探能直接看出哪些节点连不上 / 卡在 banner（实测出现过 `188.185.42.214:tcp-timeout`）。
-3. **择优**：首次连耗时最低的那个；**每次重连**都重新解析 + 探测，并**避开上次用的节点**选下一个最快的
-   （只有它一个可用时才复用）。
-4. **怎么固定到那个 IP**：在数据目录 `logs\ssh-node-pick-<pid>.cfg` 写一份临时 ssh 配置 =
-   `Host <别名>`（`HostName <IP>` + `HostKeyAlias <原域名>`）+ 你 `~/.ssh/config` 的原文，然后
-   `ssh -F <临时配置> …`。这样 `Host` 匹配、`known_hosts` 主机键校验（仍按 `lxplus.cern.ch` 查）、
-   `IdentityFile`、`ProxyJump` 等全部保持原样，只有“连到哪个 IP”变了。
-5. **连不上就换**：还没成功登录过时，若某节点连密码/验证码提示都没出现就退出（exit 255，多半是节点连不上）→
-   换下一个节点再试（最多 3 次）。
-6. **回退**：任何一步不适用/失败（非 ssh 命令、ProxyJump 复杂写法、没有 `~/.ssh/config`、DNS 无结果、
-   全部探测失败）→ 写一条 WARN 日志后退回原始 ssh 命令，行为与以前一致。
-
-日志（`logs\wtop.log`）里看这些行对比效果：
-
-```
-node-pick: enabled target=lxplus.cern.ch jump=lxplus override=lxplus first=最快节点 reconnect=换节点
-node-pick: probe lxplus.cern.ch: ok=15/15 [188.184.116.108:461ms, …] fail=[188.185.42.214:tcp-timeout]
-node-pick: choose lxplus=188.185.41.176 (rtt=536ms, #1/15)
-profile=sysu01 attempt #1 starting node=188.185.41.176
-…
-node-pick: probe lxplus.cern.ch: ok=14/15 [...]
-node-pick: switch lxplus 188.185.41.176 -> 137.138.154.90 (rtt=390ms, #1/14; 避开上次用的节点)
-profile=sysu01 attempt #2 starting node=137.138.154.90
-```
-
-注意：`-F` 临时配置是整份复制 `~/.ssh/config` 再在最前面加覆盖块；若 config 里有 `Include`（相对路径在
-`-F` 下会失效）或 `ProxyCommand`，开关会自动退化为默认行为（日志里是 `node-pick: 不适用（…）`）。
+`lxplus` 多节点择优 / 重连换节点在 docs/02 起**暂停**：不再自动选点、不再对候选地址测速、不再往 `logs\` 写 `ssh-node-pick-*.cfg`。
+档案字段 `NodeOptimize` 保留只用于迁移提示；`NodePicker.cs` 留作测试。是否/如何恢复见 docs/04（默认关闭；恢复需证明配置/主机校验等价）。
 
 ## 已知限制
 

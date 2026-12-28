@@ -267,13 +267,91 @@ public static class Program
             if (extras.Count > 0) command = command + " " + string.Join(' ', extras);
         }
 
-        return RunProxied(profile, command);
+        // docs/02：只有「明确受支持的交互式 ssh 档案」才允许自动恢复与自动代填；
+        // 通用 run / 带远程命令 / 转发 / 未知命令 → 一次性（OneShot）：只跑一次、不代填、不自动重试。
+        var kind = CommandKind.OneShot;
+        if (sshMode && opts.Positional.Count == 1 && opts.Rest.Count == 0 && IsSupportedInteractiveSsh(command))
+            kind = CommandKind.InteractiveSsh;
+
+        // 测试钩子（仅测试用；正常不设）：让 `wtop run fake -- <假对端>` 走交互式路径，
+        // 这样能用假对端（不是 ssh 命令）验证自动代填/重试策略。真实交互式走 ssh 时才默认 InteractiveSsh。
+        if (Environment.GetEnvironmentVariable("WTOP_TEST_FORCE_INTERACTIVE") == "1")
+            kind = CommandKind.InteractiveSsh;
+
+        return RunProxied(profile, command, kind);
     }
 
-    private static int RunProxied(Profile profile, string commandLine)
+    /// <summary>
+    /// 判断一条命令是否是“受支持的交互式 ssh”：ssh / ssh.exe + 只有选项与 destination，
+    /// 没有远程命令、没有转发（-L/-R/-D/-W）、没有 -N/-T/-n/-f 这类非交互用法；无法确定 → 不算（OneShot）。
+    /// </summary>
+    internal static bool IsSupportedInteractiveSsh(string command)
+    {
+        if (!SplitSshCommand(command, out _, out var rest)) return false;
+        var tokens = SplitCommandTokens(rest);
+        var takesArg = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o",
+            "-P", "-p", "-Q", "-R", "-S", "-W", "-w", "-X",
+        };
+        var nonInteractive = new HashSet<string>(StringComparer.Ordinal) { "-N", "-T", "-n", "-f" };
+        bool destSeen = false;
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            var t = tokens[i];
+            if (t == "--")
+            {
+                i++;
+                if (i >= tokens.Count || destSeen) return false;
+                destSeen = true;
+                i++;
+                if (i < tokens.Count) return false; // -- 之后还有东西 = 远程命令
+                break;
+            }
+            if (t.Length > 1 && t[0] == '-')
+            {
+                if (t.StartsWith("-L") || t.StartsWith("-R") || t.StartsWith("-D") || t.StartsWith("-W")) return false;
+                if (nonInteractive.Contains(t)) return false;
+                if (takesArg.Contains(t)) i++; // 跳过它的参数
+                continue;
+            }
+            if (!destSeen) { destSeen = true; continue; }
+            return false; // destination 之后还有非选项 token → 远程命令
+        }
+        return destSeen;
+    }
+
+    /// <summary>按空白切分（支持双/单引号 token）—— 判断 ssh 参数结构用。</summary>
+    internal static List<string> SplitCommandTokens(string s)
+    {
+        var list = new List<string>();
+        var sb = new StringBuilder();
+        char quote = '\0';
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (quote != '\0')
+            {
+                if (c == quote) quote = '\0';
+                else sb.Append(c);
+                continue;
+            }
+            if (c == '"' || c == '\'') { quote = c; continue; }
+            if (char.IsWhiteSpace(c))
+            {
+                if (sb.Length > 0) { list.Add(sb.ToString()); sb.Clear(); }
+                continue;
+            }
+            sb.Append(c);
+        }
+        if (sb.Length > 0) list.Add(sb.ToString());
+        return list;
+    }
+
+    private static int RunProxied(Profile profile, string commandLine, CommandKind kind)
     {
         var sessionId = _sessionIdOverride ?? Diag.NewSessionId();
-        var key = profile.Key;
+        bool interactive = kind == CommandKind.InteractiveSsh;
         Native.SetConsoleTitleW($"wtop - {profile.Name}");
 
         // 防断连 1/2：给 ssh 命令补上保活参数（命令里已显式写 ServerAliveInterval 就不动）。
@@ -283,68 +361,52 @@ public static class Program
         // “banner 交换”等待，而这段等待包含跳板机 lxplus 的整段认证（密码 + 2FA）——实测成功时到密码提示
         // 就要 2.4~13 秒，15 秒太紧：2026-12-17 17:22 断线后跳板稍慢，6 次重连全在 15 秒被掐死
         //（Connection timed out during banner exchange）。放宽到 60 秒后，跳板慢也能等到提示完成登录。
+        // 注：docs/04 会把这里改成“默认继承 OpenSSH 配置”；本步（02）保持原样以免丢失对照。
         var baseCommand = AugmentKeepAlive(commandLine);
 
-        // 实验开关：lxplus 多节点择优 / 重连换节点（档案字段 NodeOptimize；环境变量 WTOP_NODE_OPTIMIZE=1/0 可强制开关，CLI 测试用）。
-        bool nodeOptimize = profile.NodeOptimize;
-        var envNodeOpt = Environment.GetEnvironmentVariable("WTOP_NODE_OPTIMIZE");
-        if (envNodeOpt is "1" or "true" or "on" or "yes") nodeOptimize = true;
-        else if (envNodeOpt is "0" or "false" or "off" or "no") nodeOptimize = false;
-        NodePicker? nodePicker = null;
-        if (nodeOptimize)
-        {
-            nodePicker = NodePicker.Create(baseCommand, out var nodeWhy);
-            if (nodePicker is null)
-                Log.Warn("wtop", "node-pick: not applicable -> default ssh");
-            else
-                Log.Info("wtop", "node-pick: enabled");
-        }
+        // 节点择优：docs/02 起暂停（不再自动选点；档案旧选项保留用于迁移提示；不再写 logs\ssh-node-pick-*.cfg）。
+        if (profile.NodeOptimize)
+            Log.Info("wtop", "node-pick: paused by policy (docs/02) -> profile option kept for migration hint only");
 
-        // 防断连 2/2：ssh 因连接丢失退出（exit 255）时自动重连，密码/验证码照旧自动填。
-        // 只有这一场确实完成过登录（填过密码或验证码）才重连，避免把"密码输错 / Ctrl+C"当成掉线。
         bool autoReconnect = profile.AutoReconnect
                              && Environment.GetEnvironmentVariable("WTOP_RECONNECT") != "0";
-        int maxReconnect = 0;
-        if (int.TryParse(Environment.GetEnvironmentVariable("WTOP_RECONNECT_MAX"), out var mr) && mr >= 0)
-            maxReconnect = mr;
+        var policy = RetryPolicy.FromEnvironment(out var policyNote);
+        var tracker = new RetryTracker(policy, () => Environment.TickCount64);
+        if (policyNote is not null)
+        {
+            Log.Warn("wtop", policyNote);
+            Console.Write($"\r\n[wtop] {policyNote}\r\n");
+        }
+        var fingerprint = ProfileStore.Fingerprint(profile.Name);
 
-        // 诊断（docs/01）：结构化事件只写白名单字段；命令原文、密钥、终端正文不进日志。
         Diag.Event(sessionId, 0, DiagEvent.Requested, new DiagFields
         {
-            Target = profile.Name, Source = "user", CommandKind = "unknown", Mode = "conpty", Route = "unknown", Trusted = false,
+            Target = profile.Name, Source = "user",
+            CommandKind = interactive ? "interactive" : "oneshot", Mode = "conpty", Route = "unknown", Trusted = false,
         });
         Diag.Event(sessionId, 0, DiagEvent.PlanResolved, new DiagFields
         {
-            Target = profile.Name, Source = "process", CommandKind = "unknown", Mode = "conpty", Route = "unknown", Trusted = false,
+            Target = profile.Name, Source = "process",
+            CommandKind = interactive ? "interactive" : "oneshot", Mode = "conpty", Route = "unknown", Trusted = false,
+            Phase = RetryPolicy.Mode,
         });
-        Log.Info("wtop", $"profile={profile.Name} session={sessionId} start autoReconnect={autoReconnect} maxReconnect={maxReconnect} nodeOptimize={nodeOptimize}");
+        if (!interactive) Log.Info("wtop", "mode: one-shot (no auto-retry, no auto-fill)");
+        Log.Info("wtop", $"profile={profile.Name} session={sessionId} start autoReconnect={autoReconnect} maxAuto={policy.MaxExtra} interactive={interactive}");
 
-        int reconnectCount = 0;
-        int delaySeconds = 1;
-        bool everHealthy = false;
+        var current = profile;
+        int attempts = 0;
+        bool everConfirmed = false;
 
         while (true)
         {
-            // 下面这些状态每场连接独立：重连后 LoginFlow 重新建一个，检测器重新武装，才能再自动填密码/验证码。
-            var attempt = reconnectCount + 1;
-            var attemptStart = DateTime.Now;
-            var lastOutputAt = attemptStart;
+            attempts++;
+            var attempt = attempts;
+            var attemptStartTick = Environment.TickCount64;
+            var lastOutputAt = DateTime.Now;
             var sshCarry = "";
             var seenSshFaults = new HashSet<string>();
 
-            // 节点优化：每次尝试前重新解析候选、并行探测（TCP+SSH banner），首次选最快、重连避开上次用的节点。
-            string attemptCommand = baseCommand;
-            string nodeTag = "";
-            if (nodePicker is not null)
-            {
-                var pick = nodePicker.PickNext();
-                if (pick is not null)
-                {
-                    attemptCommand = nodePicker.BuildCommand(baseCommand);
-                    nodeTag = " node=selected";
-                }
-            }
-            Log.Info("wtop", $"profile={profile.Name} attempt #{attempt} starting{nodeTag}");
+            Log.Info("wtop", $"profile={profile.Name} attempt #{attempt} starting");
 
             var runner = new PtyRunner();
             runner.OnChildStarted = () => Diag.Event(sessionId, attempt, DiagEvent.ChildStarted, new DiagFields
@@ -352,22 +414,26 @@ public static class Program
                 Target = profile.Name, Source = "process",
             });
             // 看到密码提示但档案没存密码 → 不自动注入（交给用户手输）；记一行日志便于核对。
-            var flow = new LoginFlow(profile)
+            var flow = new LoginFlow(current)
             {
                 OnNotice = msg => Log.Info("wtop", msg),
             };
-            var injector = new AutoFillInjector(
-                flow,
-                profile.Password,
-                ct => Totp.NowFresh(profile.Digits, profile.Period, profile.Algorithm, key, ct: ct),
-                write: bytes => runner.WriteInput(bytes),
-                info: msg => Log.Info("wtop", msg),
-                warn: msg => Log.Warn("wtop", msg),
-                error: msg => Log.Error("wtop", msg),
-                sessionId: sessionId,
-                attempt: attempt);
+            AutoFillInjector? injector = null;
+            if (interactive)
+            {
+                var key = current.Key;
+                injector = new AutoFillInjector(
+                    flow,
+                    current.Password,
+                    ct => Totp.NowFresh(current.Digits, current.Period, current.Algorithm, key, ct: ct),
+                    write: bytes => runner.WriteInput(bytes),
+                    info: msg => Log.Info("wtop", msg),
+                    warn: msg => Log.Warn("wtop", msg),
+                    error: msg => Log.Error("wtop", msg),
+                    sessionId: sessionId,
+                    attempt: attempt);
+            }
 
-            // runner.OnLog：诊断日志写 stderr 的旧回调已不再使用（原始文本不再输出）。
             runner.OnOutput = (buffer, count) =>
             {
                 lastOutputAt = DateTime.Now;
@@ -379,31 +445,35 @@ public static class Program
                 {
                     var line = CleanLine(lines[li]);
                     if (line.Length == 0 || line.Length > 300) continue;
-                    var kind = ClassifyTransportFault(line);
-                    if (kind is not null && seenSshFaults.Add(kind))
+                    var k = ClassifyTransportFault(line);
+                    if (k is not null && seenSshFaults.Add(k))
                     {
                         Diag.Event(sessionId, attempt, DiagEvent.TransportFault, new DiagFields
                         {
-                            Transport = kind, Source = "terminal", Trusted = false,
+                            Transport = k, Source = "terminal", Trusted = false,
                         });
                     }
                 }
 
                 // 整段输出在（状态机+闸门的）锁内喂进去；动作由 injector 处理（写前复查、可取消）。
-                injector.Feed(new ReadOnlySpan<byte>(buffer, 0, count));
+                injector?.Feed(new ReadOnlySpan<byte>(buffer, 0, count));
             };
 
-            // 定时：窗口到期（没有新输出也要触发）/ 确认“提示后静默”的候选行。
-            using var tickTimer = new System.Threading.Timer(_ =>
+            // 定时：窗口到期（没有新输出也要触发）/ 确认“提示后静默”的候选行。（OneShot 不代填 → 不需要定时器）
+            System.Threading.Timer? tickTimer = null;
+            if (injector is not null)
             {
-                try { injector.Tick(); } catch { /* 定时器回调不能抛 */ }
-            }, null, 50, 50);
+                tickTimer = new System.Threading.Timer(_ =>
+                {
+                    try { injector.Tick(); } catch { /* 定时器回调不能抛 */ }
+                }, null, 50, 50);
+            }
 
             int exitCode = 0;
             try
             {
-                exitCode = runner.Run(attemptCommand);
-                injector.Cancel(); // 连接结束：取消还没写出去的任务
+                exitCode = runner.Run(baseCommand);
+                injector?.Cancel(); // 连接结束：取消还没写出去的任务
 
                 // 事实顺序：子进程退出 → 泵结束（输出/输入线程是否在时限内结束）→ 清理（finally 里 Dispose 后）
                 Diag.Event(sessionId, attempt, DiagEvent.ChildExited, new DiagFields
@@ -429,8 +499,8 @@ public static class Program
                 Log.Error("wtop", $"attempt failed: {Diag.ErrorSummary(ex)}");
                 Diag.Event(sessionId, attempt, DiagEvent.Decision, new DiagFields
                 {
-                    Action = "stop", Reason = "local-error", Source = "process",
-                    RetriesUsed = reconnectCount, RetriesLimit = maxReconnect,
+                    Action = "manual", Reason = "local-error", Source = "process",
+                    RetriesUsed = tracker.ExtraUsed, RetriesLimit = policy.MaxExtra,
                 });
                 Diag.Event(sessionId, attempt, DiagEvent.SessionEnded, new DiagFields
                 {
@@ -441,7 +511,7 @@ public static class Program
             }
             finally
             {
-                try { tickTimer.Dispose(); } catch { }
+                try { tickTimer?.Dispose(); } catch { }
                 try { runner.Dispose(); } catch { }
                 Diag.Event(sessionId, attempt, DiagEvent.CleanupDone, new DiagFields
                 {
@@ -451,125 +521,155 @@ public static class Program
                 });
             }
 
-            var lifetime = DateTime.Now - attemptStart;
+            var lifetimeMs = Environment.TickCount64 - attemptStartTick;
             var sinceOutput = (int)(DateTime.Now - lastOutputAt).TotalSeconds;
-            // 只有正向证据确认进入过会话（Last login / shell 提示符）才算 everHealthy；
-            // “发了密码/验证码”和“超时”都不算登录成功。注意：这是终端文本证据（trusted=false），不是可信的 TargetConfirmed。
+            // 只有正向证据确认进入过会话（Last login / shell 提示符）才算“本轮确认过”；
+            // 注意：这是终端文本证据（trusted=false），不是可信的 TargetConfirmed；而且不再用「历史成功」授权重试。
+            bool everConfirmedBefore = everConfirmed;
             if (flow.SessionEntered)
             {
-                everHealthy = true;
-                delaySeconds = 1; // 这一场真登录成功了，重连退避清零
+                everConfirmed = true;
                 Diag.Event(sessionId, attempt, DiagEvent.EvidenceObserved, new DiagFields
                 {
                     Source = "terminal", Trusted = false, Reason = "session-entered",
                 });
             }
-            Log.Info("wtop", $"child exited code={exitCode} sessionEntered={flow.SessionEntered} authRejected={flow.AuthRejected} authRejectedReason={flow.AuthRejectedReason ?? "-"} passwordSent={flow.PasswordSent} otpSent={flow.OtpSent} autoFillAllowed={flow.AutoFillAllowed} session={(int)lifetime.TotalMinutes}m{lifetime.Seconds}s lastOutput={sinceOutput}s ago everHealthy={everHealthy} stop={flow.StopReason ?? "-"}");
+            Log.Info("wtop", $"child exited code={exitCode} sessionEntered={flow.SessionEntered} authRejected={flow.AuthRejected} authRejectedReason={flow.AuthRejectedReason ?? "-"} passwordSent={flow.PasswordSent} otpSent={flow.OtpSent} autoFillAllowed={flow.AutoFillAllowed} session={(int)(lifetimeMs / 60000)}m{(int)(lifetimeMs % 60000 / 1000)}s lastOutput={sinceOutput}s ago");
 
-            var decision = DecideAfterExit(exitCode, autoReconnect, reconnectCount, maxReconnect,
-                flow.SessionEntered, flow.AuthRejected, everHealthy, flow.PasswordSent, flow.OtpSent, nodePicker is not null);
-            var reason = DecisionReasonCode(decision, exitCode, autoReconnect, reconnectCount, maxReconnect,
-                flow.SessionEntered, flow.AuthRejected, everHealthy, flow.PasswordSent, flow.OtpSent, nodePicker is not null);
+            var facts = new RetryFacts
+            {
+                ExitCode = exitCode,
+                AutoReconnect = autoReconnect,
+                Interactive = interactive,
+                SessionEntered = flow.SessionEntered,
+                AuthRejected = flow.AuthRejected,
+                CredentialTouched = flow.PasswordPromptSeen || flow.PasswordSent || flow.OtpSent,
+                ManualInput = runner.UserInputSeen,
+                ProfileChanged = ProfileStore.Fingerprint(profile.Name) != fingerprint,
+                CleanupOk = runner.OutputPumpJoined && runner.InputPumpJoined,
+                LifetimeMs = lifetimeMs,
+                EverConfirmed = everConfirmedBefore,
+            };
+            var outcome = tracker.Decide(facts);
 
             Diag.Event(sessionId, attempt, DiagEvent.Decision, new DiagFields
             {
-                Action = decision == ExitDecision.Exit ? "stop" : (decision == ExitDecision.RetryNode ? "retry-node" : "retry"),
-                Reason = reason,
-                RetriesUsed = reconnectCount,
-                RetriesLimit = maxReconnect,
+                Action = RetryTracker.ActionToken(outcome.Action),
+                Reason = outcome.Reason,
+                RetriesUsed = outcome.RetriesUsed,
+                RetriesLimit = outcome.RetriesLimit,
                 Target = profile.Name,
                 Source = "process",
             });
 
-            if (decision == ExitDecision.Exit)
+            if (outcome.Action != RetryAction.Retry)
             {
                 if (flow.AuthRejected)
                 {
-                    Log.Warn("wtop", $"exit: authentication rejected ({flow.AuthRejectedReason ?? flow.StopReason}) -> no auto-reconnect (code={exitCode})");
+                    Log.Warn("wtop", $"exit: authentication rejected ({flow.AuthRejectedReason ?? flow.StopReason}) -> stop (code={exitCode})");
                     Console.Write("\r\n[wtop] 认证被拒绝（密码或验证码不对 / 种子过期），已停止自动填充，不再自动重连。请检查密码或密钥。\r\n");
+                }
+                else if (outcome.Action == RetryAction.Manual)
+                {
+                    Log.Warn("wtop", $"exit: manual retry needed ({outcome.Reason}) code={exitCode} autoUsed={outcome.RetriesUsed}/{outcome.RetriesLimit}");
+                    Console.Write("\r\n[wtop] " + StopManualMessage(outcome, profile.Name) + "\r\n");
                 }
                 else
                 {
-                    Log.Info("wtop", $"exit: not reconnecting (code={exitCode} reason={reason})");
+                    Log.Info("wtop", $"exit: stop ({outcome.Reason}) code={exitCode}");
                 }
                 Diag.Event(sessionId, attempt, DiagEvent.SessionEnded, new DiagFields
                 {
-                    Action = "stop", Reason = reason, ExitCode = exitCode, Source = "process",
+                    Action = "stop", Reason = outcome.Reason, ExitCode = exitCode, Source = "process",
                 });
                 Diag.Flush();
                 return exitCode;
             }
 
-            reconnectCount++;
-            int wait = Math.Clamp(delaySeconds, 1, 30);
-            delaySeconds = Math.Min(delaySeconds * 2, 30);
-            bool nodeRetry = decision == ExitDecision.RetryNode;
-            if (nodeRetry)
-            {
-                wait = 1;
-                Log.Warn("wtop", $"node-pick: attempt failed before any prompt (code={exitCode}) -> try another node");
-            }
-            Log.Warn("wtop", $"disconnected (code={exitCode}) -> reconnect #{reconnectCount} in {wait}s (max={maxReconnect})" + (nodeRetry ? " [node switch]" : ""));
+            int wait = Math.Max(0, outcome.DelayMs);
+            Log.Warn("wtop", $"disconnected (code={exitCode}) -> auto retry #{outcome.RetriesUsed + 1} in {wait}ms (limit={outcome.RetriesLimit}; mode={RetryPolicy.Mode})");
             Diag.Event(sessionId, attempt, DiagEvent.RetryScheduled, new DiagFields
             {
-                Action = nodeRetry ? "retry-node" : "retry",
-                WaitMs = wait * 1000,
-                RetriesUsed = reconnectCount,
-                RetriesLimit = maxReconnect,
+                Action = "retry",
+                WaitMs = wait,
+                RetriesUsed = outcome.RetriesUsed + 1,
+                RetriesLimit = outcome.RetriesLimit,
                 Source = "process",
             });
+            Console.Write($"\r\n[wtop] 连接断开，{Math.Max(1, (int)Math.Round(wait / 1000.0))} 秒后自动重连（第 {outcome.RetriesUsed + 1} 次，上限 {outcome.RetriesLimit}）；按 Ctrl+C 可取消。\r\n");
 
-            // 断线时在后台探一下网络（不挡重连）—— docs/01：硬编码外站探测（lxplus/baidu）默认关闭，不再外连。
-            Console.Write($"\r\n[wtop] 连接断开，{wait} 秒后自动重连（第 {reconnectCount} 次）；按 Ctrl+C 可取消。\r\n");
-            Thread.Sleep(wait * 1000);
+            // 可取消等待：Ctrl+C → 立刻停；返回 false → 不得再启动下一轮。
+            bool proceed; bool cancelled;
+            using (var cts = new CancellationTokenSource())
+            {
+                ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; cts.Cancel(); };
+                Console.CancelKeyPress += handler;
+                try { proceed = WaitForRetry(wait, out cancelled, cts.Token); }
+                finally { Console.CancelKeyPress -= handler; }
+            }
+            if (!proceed || cancelled)
+            {
+                Log.Warn("wtop", "cancelled during retry wait -> stop");
+                Diag.Event(sessionId, attempt, DiagEvent.Cancelled, new DiagFields { Action = "cancel", Reason = "user-cancelled", Source = "user" });
+                Diag.Event(sessionId, attempt, DiagEvent.SessionEnded, new DiagFields { Action = "stop", Reason = "user-cancelled", Source = "user" });
+                Console.Write("\r\n[wtop] 已取消自动重连。\r\n");
+                Diag.Flush();
+                return 130;
+            }
+
+            // 等待后重新核对（docs/02 2.2.4 / 2.2.6）：档案指纹是否变了 / 是否已读不了；变了/不可读 → 转人工，不再启动。
+            // 同时重新读一份档案（新尝试不得沿用旧密码/旧种子 —— C04）。
+            Profile? fresh = null;
+            try { fresh = ProfileStore.Load(profile.Name); } catch { fresh = null; }
+            if (fresh is null || ProfileStore.Fingerprint(profile.Name) != fingerprint)
+            {
+                var changed = new RetryOutcome(RetryAction.Manual, "profile-changed", RetriesUsed: outcome.RetriesUsed, RetriesLimit: outcome.RetriesLimit);
+                Log.Warn("wtop", $"exit: profile changed/unreadable while waiting -> manual retry (code={exitCode})");
+                Diag.Event(sessionId, attempt, DiagEvent.Decision, new DiagFields
+                {
+                    Action = "manual", Reason = "profile-changed", RetriesUsed = outcome.RetriesUsed, RetriesLimit = outcome.RetriesLimit,
+                    Target = profile.Name, Source = "process",
+                });
+                Diag.Event(sessionId, attempt, DiagEvent.SessionEnded, new DiagFields
+                {
+                    Action = "stop", Reason = "profile-changed", ExitCode = exitCode, Source = "process",
+                });
+                Console.Write("\r\n[wtop] " + StopManualMessage(changed, profile.Name) + "\r\n");
+                Diag.Flush();
+                return exitCode;
+            }
+            current = fresh;
+            tracker.NoteExtraStart(Environment.TickCount64);
             // 回到循环顶部：新的 PtyRunner 重新进入原始模式，新的 LoginFlow 重新武装检测器，重新登录。
         }
     }
 
-    /// <summary>把退出后的重连判定归成一个短原因码（诊断用；不改判定本身）。</summary>
-    internal static string DecisionReasonCode(ExitDecision decision, int exitCode, bool autoReconnect, int reconnectCount, int maxReconnect,
-        bool sessionEntered, bool authRejected, bool everHealthy, bool passwordSent, bool otpSent, bool nodeOptimize)
+    /// <summary>人工/上限停止时的提示（中文在 locale\zh.json 的 stop.* 键；缺失时回退 key 原文）。</summary>
+    internal static string StopManualMessage(RetryOutcome o, string profileName)
     {
-        bool attemptedCreds = passwordSent || otpSent;
-        if (decision == ExitDecision.RetryNode) return "node-retry";
-        if (decision == ExitDecision.Reconnect) return "session-dropped";
-        if (exitCode != 255) return "exit-code-not-255";
-        if (authRejected) return "auth-rejected";
-        if (!everHealthy && !sessionEntered && !attemptedCreds && nodeOptimize && reconnectCount < 3) return "node-retry";
-        bool dropped = sessionEntered || everHealthy;
-        if (!dropped) return "no-session-evidence";
-        if (!autoReconnect) return "auto-reconnect-off";
-        if (maxReconnect > 0 && reconnectCount >= maxReconnect) return "limit-reached";
-        return "other";
+        string head = o.Reason switch
+        {
+            "credentials-unconfirmed" => I18n.T("stop.credentials"),
+            "unknown-drop" => I18n.T("stop.unknown"),
+            "limit-reached" or "rolling-limit" => I18n.T("stop.limit", o.RetriesUsed, o.RetriesLimit),
+            "profile-changed" => I18n.T("stop.profile"),
+            "cleanup-incomplete" => I18n.T("stop.cleanup"),
+            _ => I18n.T("stop.manual"),
+        };
+        return head + I18n.T("stop.hint", o.RetriesUsed, o.RetriesLimit, profileName);
     }
-
-    internal enum ExitDecision { Exit, Reconnect, RetryNode }
 
     /// <summary>
-    /// 子进程退出后该干什么（纯函数，SelfTest 覆盖各种失败场景）。
-    ///   · 认证被拒（AuthRejected）→ 直接退出，不重发同一套错误凭据；
-    ///   · 还没成功登录过、连提示都没见到（多半节点连不上）且开了节点择优 → 换节点再试（最多 3 次）；
-    ///   · 只有「确认进入过会话（本次或之前）」才算掉线才重连 —— 仅“填过密码/验证码”不算；
-    ///   · 其他（密码错但服务端没打印拒绝语、正常 exit、autoReconnect 关、达到上限）→ 退出。
+    /// 可取消的重连等待：Ctrl+C → 立刻停（返回 false）。「取消与等待结束同刻」→ 取消优先（再查一次 token）。
+    /// 返回 (proceed, cancelled)：proceed=false 表示被取消、不得再启动下一轮。
     /// </summary>
-    internal static ExitDecision DecideAfterExit(int exitCode, bool autoReconnect, int reconnectCount, int maxReconnect,
-        bool sessionEntered, bool authRejected, bool everHealthy, bool passwordSent, bool otpSent, bool nodeOptimize)
+    internal static bool WaitForRetry(int waitMs, out bool cancelled, CancellationToken token)
     {
-        if (exitCode != 255) return ExitDecision.Exit;
-        if (authRejected) return ExitDecision.Exit;
-
-        bool attemptedCreds = passwordSent || otpSent;
-        if (nodeOptimize && !everHealthy && !attemptedCreds && !sessionEntered && reconnectCount < 3)
-            return ExitDecision.RetryNode;
-
-        bool dropped = sessionEntered || everHealthy;
-        if (!dropped) return ExitDecision.Exit;
-        if (!autoReconnect) return ExitDecision.Exit;
-        if (maxReconnect > 0 && reconnectCount >= maxReconnect) return ExitDecision.Exit;
-        return ExitDecision.Reconnect;
+        if (waitMs > 0) token.WaitHandle.WaitOne(waitMs);
+        cancelled = token.IsCancellationRequested;   // 取消与等待结束同刻 → 取消优先（绝不再启动下一轮）
+        return !cancelled;
     }
 
-    /// <summary>把 ssh 命令拆成「可执行文件 token」和「其余参数」；不是 ssh / ssh.exe 的返回 false。</summary>
     internal static bool SplitSshCommand(string command, out string exe, out string args)
     {
         exe = "";

@@ -13,6 +13,7 @@ $ErrorActionPreference = 'Stop'
 $proj = Split-Path -Parent $PSScriptRoot
 $wtop = Join-Path $proj 'bin\Release\net10.0\win-x64\wtop.exe'
 if (-not (Test-Path -LiteralPath $wtop)) { throw "先编译：dotnet build .\wtop.csproj -c Release（找不到 $wtop）" }
+$env:WTOP_TEST_FORCE_INTERACTIVE = '1'   # 测试钩子：把 run fake 当交互式（见 Program.CmdProxy）
 $sandbox = Join-Path $proj ('.tmp-diagmarker-' + (Get-Date -Format 'HHmmss'))
 New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
 $pass = 0; $fail = 0
@@ -127,7 +128,7 @@ Check (-not $allText.Contains('pwsh -NoProfile')) 'A 日志里没有原始命令
 Write-Host ("   [A] logs 文件: " + (($all | ForEach-Object { $_.Name }) -join ', '))
 
 # ================= B. 断开 → 重试 → 上限 的时间线 =================
-Write-Host '[B] 时间线：一次打开 → exit 255 断开 → 自动重试 → 达到上限停止' -ForegroundColor Cyan
+Write-Host '[B] 时间线（02 之后）：一次打开 → exit 255 → Decision=manual/cleanup-incomplete → SessionEnded（保守：不自动重试）' -ForegroundColor Cyan
 $homeB = New-Home 'home-b'
 Add-FakeProfile $homeB 'fake' 'pw-diag-drop'
 $oldHome = $env:WTOP_HOME; $oldDiag = $env:WTOP_DIAG; $oldMax = $env:WTOP_RECONNECT_MAX; $oldNode = $env:WTOP_NODE_OPTIMIZE; $oldR = $env:WTOP_RECONNECT
@@ -141,24 +142,20 @@ try {
 Check ($codeB -eq 255) 'B 最终返回原退出码 255' "code=$codeB"
 $diagB = Join-Path $homeB 'logs\diag\s-diag0002.jsonl'
 $evB = if (Test-Path -LiteralPath $diagB) { @(Get-Content -LiteralPath $diagB -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json }) } else { @() }
-Check ($evB.Count -gt 0 -and (@($evB | ForEach-Object { $_.attempt } | Sort-Object -Unique) -join ',') -eq '0,1,2') 'B 诊断里有 attempt 0（会话级）与 attempt 1、2（两次启动）' ("attempts=" + ((@($evB | ForEach-Object { $_.attempt } | Sort-Object -Unique)) -join ','))
-foreach ($a in 1, 2) {
-    $ea = @($evB | Where-Object { $_.attempt -eq $a -and $_.event -eq 'Decision' })
-    Check ($ea.Count -eq 1) "B attempt $a 恰好一条 Decision" ("count=" + $ea.Count)
-    $seq = @($evB | Where-Object { $_.attempt -eq $a -and $_.event -in 'ChildExited','PumpEnded','CleanupDone','Decision','SessionEnded' } | ForEach-Object { $_.event })
-    $exp = if ($a -eq 1) { 'ChildExited>PumpEnded>CleanupDone>Decision' } else { 'ChildExited>PumpEnded>CleanupDone>Decision>SessionEnded' }
-    Check (($seq -join '>') -eq $exp) "B attempt $a 事实顺序：$exp" ($seq -join '>')
-}
+Check ($evB.Count -gt 0 -and (@($evB | ForEach-Object { $_.attempt } | Sort-Object -Unique) -join ',') -eq '0,1') 'B 诊断里有 attempt 0（会话级）与 attempt 1（唯一一次启动）' ("attempts=" + ((@($evB | ForEach-Object { $_.attempt } | Sort-Object -Unique)) -join ','))
+$ea = @($evB | Where-Object { $_.attempt -eq 1 -and $_.event -eq 'Decision' })
+Check ($ea.Count -eq 1) 'B attempt 1 恰好一条 Decision' ("count=" + $ea.Count)
+$seq = @($evB | Where-Object { $_.attempt -eq 1 -and $_.event -in 'ChildExited','PumpEnded','CleanupDone','Decision','SessionEnded' } | ForEach-Object { $_.event })
+$exp = 'ChildExited>PumpEnded>CleanupDone>Decision>SessionEnded'
+Check (($seq -join '>') -eq $exp) "B attempt 1 事实顺序：$exp" ($seq -join '>')
 $d1 = @($evB | Where-Object { $_.attempt -eq 1 -and $_.event -eq 'Decision' })[0]
-$d2 = @($evB | Where-Object { $_.attempt -eq 2 -and $_.event -eq 'Decision' })[0]
-Check ($d1.action -eq 'retry' -and $d1.reason -eq 'session-dropped') 'B attempt1：Decision=retry / reason=session-dropped（曾进入会话 → 按现有规则重连）' ("$($d1.action)/$($d1.reason)")
-Check ($d2.action -eq 'stop' -and $d2.reason -eq 'limit-reached') 'B attempt2：Decision=stop / reason=limit-reached（WTOP_RECONNECT_MAX=1）' ("$($d2.action)/$($d2.reason)")
-Check (@($evB | Where-Object { $_.event -eq 'RetryScheduled' }).Count -eq 1 -and @($evB | Where-Object { $_.event -eq 'RetryScheduled' })[0].attempt -eq 1) 'B RetryScheduled 一条（attempt1 之后，WaitMs=1000）' ("wait=" + @($evB | Where-Object { $_.event -eq 'RetryScheduled' })[0].waitMs)
-Check (@($evB | Where-Object { $_.event -eq 'SessionEnded' }).Count -eq 1 -and @($evB | Where-Object { $_.event -eq 'SessionEnded' })[0].attempt -eq 2) 'B SessionEnded 一条（最后 attempt）'
+Check ($d1.action -eq 'manual' -and $d1.reason -eq 'cleanup-incomplete') 'B attempt1：Decision=manual / reason=cleanup-incomplete（ConPTY 清理未确认 → 保守转人工、不自动重试；05 修生命周期后才走预算）' ("$($d1.action)/$($d1.reason)")
+Check (@($evB | Where-Object { $_.event -eq 'RetryScheduled' }).Count -eq 0) 'B 没有 RetryScheduled（cleanup-incomplete → 不自动重试）'
+Check (@($evB | Where-Object { $_.event -eq 'SessionEnded' }).Count -eq 1 -and @($evB | Where-Object { $_.event -eq 'SessionEnded' })[0].reason -eq 'cleanup-incomplete') 'B SessionEnded 一条（reason=cleanup-incomplete）'
 $childStarted = @($evB | Where-Object { $_.event -eq 'ChildStarted' }).Count
-Check ($childStarted -eq 2) 'B ChildStarted 恰两次（共启动 2 个 SSH 进程）' "n=$childStarted"
+Check ($childStarted -eq 1) 'B ChildStarted 恰一次（只启动 1 个进程）' "n=$childStarted"
 $peerDrop = Get-Content -LiteralPath (Join-Path $sandbox 'peer-drop.txt') -Raw -ErrorAction SilentlyContinue
-Check (([regex]::Matches($peerDrop, 'start')).Count -eq 2) 'B 假对端真实启动 2 次（与 ChildStarted=2 一致）' ("peer starts=" + ([regex]::Matches($peerDrop, 'start')).Count)
+Check (([regex]::Matches($peerDrop, 'start')).Count -eq 1) 'B 假对端真实启动 1 次（与 ChildStarted=1 一致）' ("peer starts=" + ([regex]::Matches($peerDrop, 'start')).Count)
 
 # ================= C. 日志目录不可写 → 终端 I/O 不受影响 =================
 Write-Host '[C] 日志目录不可写（logs 是文件）→ 终端仍正常收发、退出码不变' -ForegroundColor Cyan
@@ -182,6 +179,7 @@ Check ($peerLogC -match 'got-password ok=True' -and $peerLogC -match 'got-otp di
 Check ($swC.ElapsedMilliseconds -lt 20000) 'C 没有因日志失败卡住/拖慢（<20s）' ("elapsed=" + $swC.ElapsedMilliseconds + "ms")
 
 # ---- 清理 ----
+Remove-Item Env:WTOP_TEST_FORCE_INTERACTIVE -ErrorAction SilentlyContinue
 Remove-Item $sandbox -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ''
 if ($fail -eq 0) { Write-Host ("诊断事件验证全部通过：" + $pass + "/" + $pass) -ForegroundColor Green; exit 0 }
