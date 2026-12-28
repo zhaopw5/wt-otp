@@ -273,93 +273,52 @@ public static class Program
             if (extras.Count > 0) command = command + " " + string.Join(' ', extras);
         }
 
-        // docs/02：只有「明确受支持的交互式 ssh 档案」才允许自动恢复与自动代填；run / 远程命令 / 转发 / 未知命令 → OneShot。
-        var kind = CommandKind.OneShot;
-        if (sshMode && opts.Positional.Count == 1 && opts.Rest.Count == 0 && IsSupportedInteractiveSsh(command))
-            kind = CommandKind.InteractiveSsh;
-
-        // 测试钩子（R2 删除）：仅测试用；让 run fake 走交互式路径以验证假对端的代填。
-        if (Environment.GetEnvironmentVariable("WTOP_TEST_FORCE_INTERACTIVE") == "1") kind = CommandKind.InteractiveSsh;
-
-        return RunProxied(snapshot, command, kind);
-    }
-    /// <summary>
-    /// 判断一条命令是否是“受支持的交互式 ssh”：ssh / ssh.exe + 只有选项与 destination，
-    /// 没有远程命令、没有转发（-L/-R/-D/-W）、没有 -N/-T/-n/-f 这类非交互用法；无法确定 → 不算（OneShot）。
-    /// </summary>
-    internal static bool IsSupportedInteractiveSsh(string command)
-    {
-        if (!SplitSshCommand(command, out _, out var rest)) return false;
-        var tokens = SplitCommandTokens(rest);
-        var takesArg = new HashSet<string>(StringComparer.Ordinal)
+        // R2：命令分类（argv 严格白名单 + 有效配置只读核验）。只认可已验证的有限结构；未知/不确定 → OneShot（不删参数、不猜）。
+        CommandDecision decision;
+        var execCommand = command;
+        if (sshMode && opts.Positional.Count == 1 && opts.Rest.Count == 0)
         {
-            "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o",
-            "-P", "-p", "-Q", "-R", "-S", "-W", "-w", "-X",
-        };
-        var nonInteractive = new HashSet<string>(StringComparer.Ordinal) { "-N", "-T", "-n", "-f" };
-        bool destSeen = false;
-        for (int i = 0; i < tokens.Count; i++)
-        {
-            var t = tokens[i];
-            if (t == "--")
+            var spec = SshCommandLine.TryParse(command);
+            if (spec is null)
             {
-                i++;
-                if (i >= tokens.Count || destSeen) return false;
-                destSeen = true;
-                i++;
-                if (i < tokens.Count) return false; // -- 之后还有东西 = 远程命令
-                break;
+                decision = new CommandDecision { Kind = CommandKind.OneShot, Reason = "unparsable-command" };
             }
-            if (t.Length > 1 && t[0] == '-')
+            else
             {
-                if (t.StartsWith("-L") || t.StartsWith("-R") || t.StartsWith("-D") || t.StartsWith("-W")) return false;
-                if (nonInteractive.Contains(t)) return false;
-                if (takesArg.Contains(t)) i++; // 跳过它的参数
-                continue;
+                decision = SshClassifier.Classify(spec, null);   // argv 层；cfg=null 时若 argv 通过 → InteractiveSsh / config-unknown
+                if (decision.Kind == CommandKind.InteractiveSsh)
+                {
+                    var cfg = SshConfigProbe.TryRead(spec, out var why);
+                    decision = SshClassifier.Classify(spec, cfg);   // 有效配置层（ssh -G，只读、3s 超时、失败 → 未知 → 仅手动连接）
+                    if (cfg is null)
+                        Log.Info("wtop", $"ssh config probe: unknown ({why}) -> manual connect only (no auto-fill / no auto-retry)");
+                    else
+                        Log.Info("wtop", $"ssh config verified: kind={decision.Kind} route={decision.Route} reason={decision.Reason} autofill={decision.AutoFill} autoretry={decision.AutoRetry}");
+                }
+                execCommand = SshCommandLine.Render(SshCommandLine.AugmentKeepAlive(spec));   // 最终交给子进程的 argv（含保活参数）
             }
-            if (!destSeen) { destSeen = true; continue; }
-            return false; // destination 之后还有非选项 token → 远程命令
         }
-        return destSeen;
-    }
-
-    /// <summary>按空白切分（支持双/单引号 token）—— 判断 ssh 参数结构用。</summary>
-    internal static List<string> SplitCommandTokens(string s)
-    {
-        var list = new List<string>();
-        var sb = new StringBuilder();
-        char quote = '\0';
-        for (int i = 0; i < s.Length; i++)
+        else
         {
-            char c = s[i];
-            if (quote != '\0')
-            {
-                if (c == quote) quote = '\0';
-                else sb.Append(c);
-                continue;
-            }
-            if (c == '"' || c == '\'') { quote = c; continue; }
-            if (char.IsWhiteSpace(c))
-            {
-                if (sb.Length > 0) { list.Add(sb.ToString()); sb.Clear(); }
-                continue;
-            }
-            sb.Append(c);
+            decision = new CommandDecision { Kind = CommandKind.OneShot, Reason = sshMode ? "extra-arguments" : "run" };
+            execCommand = AugmentKeepAlive(command);   // 非交互一次性命令：保持原字符串路径（仍只对 ssh 命令补保活）
         }
-        if (sb.Length > 0) list.Add(sb.ToString());
-        return list;
+
+        return RunProxied(snapshot, execCommand, decision);
     }
 
-    private static int RunProxied(ProfileStore.ProfileSnapshot snapshot, string commandLine, CommandKind kind)
+    private static int RunProxied(ProfileStore.ProfileSnapshot snapshot, string commandLine, CommandDecision decision)
     {
         var sessionId = _sessionIdOverride ?? Diag.NewSessionId();
         var profile = snapshot.Profile;
         var version = snapshot.Version;
+        var kind = decision.Kind;
         bool interactive = kind == CommandKind.InteractiveSsh;
+        bool autoFill = decision.AutoFill;   // R2：命令类型 / 自动填充 / 自动重试 分开；未验证配置 → 只手动连接
         Native.SetConsoleTitleW($"wtop - {profile.Name}");
 
-        // 防断连 1/2：给 ssh 命令补上保活参数（命令里已显式写 ServerAliveInterval 就不动）。docs/04 再改默认继承。
-        var baseCommand = AugmentKeepAlive(commandLine);
+        // R2：commandLine 已由 CmdProxy 按 argv 数组渲染（ssh 命令含保活参数；值仍是 15/3/TCPKeepAlive=yes/ConnectTimeout=60）。
+        var baseCommand = commandLine;
 
         // 节点择优：docs/02 起暂停（不再自动选点；档案旧选项保留用于迁移提示；不再写 logs\ssh-node-pick-*.cfg）。
         if (profile.NodeOptimize)
@@ -378,16 +337,16 @@ public static class Program
         Diag.Event(sessionId, 0, DiagEvent.Requested, new DiagFields
         {
             Target = profile.Name, Source = "user",
-            CommandKind = interactive ? "interactive" : "oneshot", Mode = "conpty", Route = "unknown", Trusted = false,
+            CommandKind = interactive ? "interactive" : "oneshot", Mode = "conpty", Route = decision.Route, Trusted = false,
         });
         Diag.Event(sessionId, 0, DiagEvent.PlanResolved, new DiagFields
         {
             Target = profile.Name, Source = "process",
-            CommandKind = interactive ? "interactive" : "oneshot", Mode = "conpty", Route = "unknown", Trusted = false,
+            CommandKind = interactive ? "interactive" : "oneshot", Mode = "conpty", Route = decision.Route, Trusted = false,
             Phase = RetryPolicy.Mode,
         });
-        if (!interactive) Log.Info("wtop", "mode: one-shot (no auto-retry, no auto-fill)");
-        Log.Info("wtop", $"profile={profile.Name} session={sessionId} start autoReconnect={autoReconnect} maxAuto={policy.MaxExtra} interactive={interactive}");
+        if (!autoFill) Log.Info("wtop", interactive ? "mode: interactive but config unverified -> manual connect only (no auto-fill / no auto-retry)" : "mode: one-shot (no auto-retry, no auto-fill)");
+        Log.Info("wtop", $"profile={profile.Name} session={sessionId} start autoReconnect={autoReconnect} maxAuto={policy.MaxExtra} kind={kind} autoFill={autoFill} route={decision.Route} reason={decision.Reason}");
 
         int attempts = 0;
         RetryReservation? pendingReservation = null;   // 已许可、等待下一轮 OnChildStarted 提交（CommitLaunch）
@@ -423,7 +382,7 @@ public static class Program
                 OnNotice = msg => Log.Info("wtop", msg),
             };
             AutoFillInjector? injector = null;
-            if (interactive)
+            if (autoFill)
             {
                 var key = profile.Key;
                 injector = new AutoFillInjector(

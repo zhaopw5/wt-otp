@@ -1591,6 +1591,99 @@ internal static class SelfTest
             }
         }
 
+        Console.WriteLine("[23] R2 命令分类：argv 严格白名单 / 有效配置 / 解析-渲染 / 未知配置只保留手动连接");
+        {
+            CommandDecision C(string cmd, SshEffectiveConfig? cfg = null) => SshClassifier.Classify(SshCommandLine.TryParse(cmd)!, cfg);
+            SshEffectiveConfig Cfg(string? remote = null, string session = "default", string tty = "auto", string x11 = "no", string? jump = null)
+                => new SshEffectiveConfig { RemoteCommand = remote, SessionType = session, RequestTty = tty, ForwardX11 = x11, ProxyJump = jump, Fields = 10 };
+
+            // ---- R2 §一 表格（argv 可判定的部分；cfg=null 时 argv 通过 → InteractiveSsh/config-unknown）----
+            var mustOne = new (string cmd, string why)[]
+            {
+                ("ssh demo.invalid uptime", "remote-command"),
+                ("ssh -N demo.invalid", "unsupported-option"),
+                ("ssh -NT demo.invalid", "unsupported-option"),
+                ("ssh -X demo.invalid uptime", "unsupported-option"),
+                ("ssh -L 8080:localhost:80 demo.invalid", "unsupported-option"),
+                ("ssh -R 9090:localhost:22 demo.invalid", "unsupported-option"),
+                ("ssh -D 1080 demo.invalid", "unsupported-option"),
+                ("ssh -T demo.invalid", "unsupported-option"),
+                ("ssh -f demo.invalid", "unsupported-option"),
+                ("ssh -o RemoteCommand=uptime demo.invalid", "config-remote-command"),
+                ("ssh -oRemoteCommand=uptime demo.invalid", "config-remote-command"),
+                ("ssh -o SessionType=none demo.invalid", "config-session-type"),
+                ("ssh -o RequestTTY=no demo.invalid", "config-requesttty-no"),
+                ("ssh -o RequestTTY=false demo.invalid", "config-requesttty-no"),
+                ("ssh -o BatchMode=yes demo.invalid", "config-batchmode"),
+                ("ssh -o LocalForward=8080:localhost:80 demo.invalid", null),
+                ("ssh demo.invalid -- ls", "remote-command"),
+                ("ssh -- demo.invalid ls", "remote-command"),
+                ("ssh", "missing-destination"),
+                ("ssh -p 99999 demo.invalid", "bad-port"),
+                ("ssh -o UnknownOption=1 demo.invalid", "unknown-o-option"),
+                ("tmux new -s x", "not-ssh"),
+                ("ssh -o \"RemoteCommand uptime\" demo.invalid", "config-remote-command"),
+                ("ssh -o \"SessionType none\" demo.invalid", "config-session-type"),
+            };
+            foreach (var (cmd, why) in mustOne)
+            {
+                var d = C(cmd);
+                bool ok = d.Kind == CommandKind.OneShot && !d.AutoFill && !d.AutoRetry && (why is null || d.Reason == why);
+                Check(ok, $"OneShot：{cmd}", $"kind={d.Kind} reason={d.Reason} fill={d.AutoFill} retry={d.AutoRetry}");
+            }
+            Check(C("ssh demo.invalid").Kind == CommandKind.InteractiveSsh && !C("ssh demo.invalid").AutoFill && !C("ssh demo.invalid").AutoRetry && C("ssh demo.invalid").Reason == "config-unknown",
+                "ssh demo.invalid（无有效配置）→ InteractiveSsh / config-unknown：只保留手动连接（不自动填充/不自动重试）");
+            var dj = C("ssh -J jump.invalid demo.invalid");
+            Check(dj.Kind == CommandKind.InteractiveSsh && dj.Route == "jump" && !dj.AutoFill, "ssh -J jump.invalid demo.invalid → 交互候选（route=jump），未验证配置时不自动填充；跳板与目标另行判断（06）");
+            Check(C("ssh -- demo.invalid").Kind == CommandKind.InteractiveSsh, "ssh -- demo.invalid → 交互候选（-- 边界保留）");
+            Check(C("ssh -p 2222 -l someone -o ServerAliveInterval=15 demo.invalid").Kind == CommandKind.InteractiveSsh, "ssh -p 2222 -l someone -o ServerAliveInterval=15 demo.invalid → 交互候选（安全选项）");
+
+            // ---- 有效配置（ssh -G 输出解析）----
+            var gPlain = SshEffectiveConfig.TryParse("hostname demo.invalid\nforwardx11 no\nrequesttty auto\nsessiontype default\n");
+            Check(gPlain is not null && gPlain.SessionType == "default" && gPlain.RequestTty == "auto" && gPlain.RemoteCommand is null && gPlain.Fields == 4, "ssh -G 解析：default/auto/forwardx11 no → 字段正确");
+            var gRemote = SshEffectiveConfig.TryParse("hostname demo.invalid\nforwardx11 no\nrequesttty auto\nsessiontype default\nremotecommand uptime\n");
+            var gNone = SshEffectiveConfig.TryParse("hostname demo.invalid\nforwardx11 no\nrequesttty false\nsessiontype none\n");
+            var gX11 = SshEffectiveConfig.TryParse("hostname demo.invalid\nforwardx11 yes\nrequesttty auto\nsessiontype default\n");
+            var gJump = SshEffectiveConfig.TryParse("hostname demo.invalid\nforwardx11 no\nrequesttty auto\nsessiontype default\nproxyjump jump.invalid\n");
+            Check(SshEffectiveConfig.TryParse("hostname a\nsessiontype none\nsessiontype default\n") is null, "ssh -G 重复且冲突的字段 → 视为未知（null）");
+            var gDup = SshEffectiveConfig.TryParse("hostname demo.invalid\nidentityfile C:\\a\nidentityfile C:\\b\nforwardx11 no\nrequesttty auto\nsessiontype default\n");
+            Check(gDup is not null && gDup.RequestTty == "auto" && gDup.SessionType == "default" && gDup.Fields == 5, "ssh -G 无关重复键（如 identityfile）不视为歧义：仍解析相关字段（真实输出 7 个 identityfile）");
+            var vOk = C("ssh demo.invalid", Cfg());
+            Check(vOk.Kind == CommandKind.InteractiveSsh && vOk.AutoFill && vOk.AutoRetry && vOk.Reason == "interactive-verified" && vOk.Route == "direct", "有效配置验证通过（default/auto/no）→ InteractiveSsh + AutoFill=true + AutoRetry=true（资格候选；实际重试仍过 R1 证据）", $"{vOk.Kind}/{vOk.Reason}/{vOk.Route}");
+            var vRem = C("ssh demo.invalid", gRemote);
+            Check(vRem.Kind == CommandKind.OneShot && vRem.Reason == "config-remote-command" && !vRem.AutoFill, "有效配置 remotecommand uptime → OneShot");
+            var vNone = C("ssh demo.invalid", gNone);
+            Check(vNone.Kind == CommandKind.OneShot && vNone.Reason == "config-session-type", "有效配置 sessiontype none → OneShot");
+            var vTty = C("ssh demo.invalid", Cfg(tty: "false"));
+            Check(vTty.Kind == CommandKind.OneShot && vTty.Reason == "config-requesttty-no", "有效配置 requesttty false → OneShot");
+            var vX = C("ssh demo.invalid", gX11);
+            Check(vX.Kind == CommandKind.OneShot && vX.Reason == "config-forwardx11", "有效配置 forwardx11 yes → OneShot");
+            var vJ = C("ssh demo.invalid", gJump);
+            Check(vJ.Kind == CommandKind.InteractiveSsh && !vJ.AutoFill && !vJ.AutoRetry && vJ.Route == "jump" && vJ.Reason == "jump-manual",
+                "有效配置 proxyjump → InteractiveSsh route=jump，但多跳只保留手动连接（AutoFill=false / AutoRetry=false）");
+            var dj2 = C("ssh -J jump.invalid demo.invalid", Cfg());
+            Check(dj2.Kind == CommandKind.InteractiveSsh && !dj2.AutoFill && !dj2.AutoRetry && dj2.Route == "jump" && dj2.Reason == "jump-manual",
+                "ssh -J （有效配置通过）→ InteractiveSsh route=jump / jump-manual（不自动填充、不自动重试）");
+
+            // ---- tokenizer / 渲染往返（引号、空参数、带空格路径、末尾反斜杠、嵌套引号）----
+            var t1 = SshCommandLine.TryTokenize("ssh \"a b\" \"\" c");
+            Check(t1 is not null && t1.Count == 4 && t1[1] == "a b" && t1[2] == "" && t1[3] == "c", "TryTokenize：双引号 token / 空参数");
+            Check(SshCommandLine.TryTokenize("ssh \"unclosed") is null && SshCommandLine.TryTokenize("ssh \"a\\\"b\"") is not null, "TryTokenize：未闭合引号 → null（不猜）；转义引号可解析");
+            var spec = new SshCommandSpec
+            {
+                Exe = "ssh",
+                Args = new List<string> { "-o", "User=John Doe", "-J", "jump host", "-F", "C:\\Program Files\\cfg", "demo.invalid", "with space", "trail\\", "quote\"inside", "" },
+            };
+            var line = SshCommandLine.Render(spec);
+            var back = SshCommandLine.TryParse(line);
+            Check(back is not null && back.Exe == "ssh" && back.Args.SequenceEqual(spec.Args), "Render → TryParse 往返：带空格/引号/末尾反斜杠/空参数/带空格路径 全部保持", line);
+            var aug = SshCommandLine.AugmentKeepAlive(back!);
+            Check(aug.Args.SequenceEqual(new[] { "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "TCPKeepAlive=yes", "-o", "ConnectTimeout=60" }.Concat(spec.Args)),
+                "AugmentKeepAlive(spec)：补 15/3/yes/60 四组参数，原参数顺序不变");
+            var already = SshCommandLine.TryParse("ssh -o ServerAliveInterval=30 demo.invalid")!;
+            Check(SshCommandLine.AugmentKeepAlive(already).Args.SequenceEqual(already.Args), "已有 ServerAliveInterval → 不重复补保活");
+        }
+
         Console.WriteLine();
         if (failed == 0)
         {
