@@ -25,6 +25,7 @@ internal sealed class MainForm : Form
     private readonly Button _btnLogs;
     private readonly ComboBox _langCombo;
     private readonly Label _lblLang;
+    private readonly Label _lblManualOnly;
     private readonly StatusStrip _status;
     private readonly ToolStripStatusLabel _statusMsg;
     private readonly ToolStripStatusLabel _statusCode;
@@ -110,8 +111,19 @@ internal sealed class MainForm : Form
         _status.Items.Add(_statusMsg);
         _status.Items.Add(_statusCode);
 
+        // R4：用户选择连接之前就说明——当前版本断开后只能手动重试（自动重连暂停；自动填写不受影响）。
+        _lblManualOnly = new Label
+        {
+            Dock = DockStyle.Bottom,
+            Height = 26,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(12, 0, 0, 0),
+            AutoEllipsis = true,
+        };
+
         Controls.Add(_list);
         Controls.Add(top);
+        Controls.Add(_lblManualOnly);
         Controls.Add(_status);
 
         _timer = new System.Windows.Forms.Timer { Interval = 1000 };
@@ -169,6 +181,7 @@ internal sealed class MainForm : Form
             _btnConnect.Text = I18n.T("gui.connect");
             _btnFolder.Text = I18n.T("gui.openFolder");
             _btnLogs.Text = I18n.T("gui.openLogs");
+            _lblManualOnly.Text = I18n.T("gui.manualOnlyNote");
 
             _list.Columns[0].Text = I18n.T("gui.col.name");
             _list.Columns[1].Text = I18n.T("gui.col.account");

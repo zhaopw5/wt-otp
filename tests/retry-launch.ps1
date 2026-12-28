@@ -138,26 +138,38 @@ exit 255
     Check (($r1Results[0].Code -eq $r1Results[1].Code) -and ($r1Results[0].Launches -eq $r1Results[1].Launches) -and ($r1Results[0].Action -eq $r1Results[1].Action) -and ($r1Results[0].Reason -eq $r1Results[1].Reason) -and ($r1Results[0].Auth -eq $r1Results[1].Auth)) 'R1 两轮对照：退出码/启动数/Decision/代填事件完全一致（测试变量已无效）' ("none=$($r1Results[0].Action)/$($r1Results[0].Reason) set1=$($r1Results[1].Action)/$($r1Results[1].Reason)")
 
     # ---------- R2：隔离配置的交互式首连失败 → 保守转人工，只启动 1 次 ----------
-    Write-Host "[R2] 隔离配置首连失败（127.0.0.1:$port → 拒绝）→ -G 核验通过但清理未确认 → 保守转人工，只启动 1 次" -ForegroundColor Cyan
+    # R4：不再要求“清理必须超时”。原因由实际清理观察 + 证据决定：
+    #   当前 ConPTY 清理未确认 → cleanup-unconfirmed；若 05 修好清理，则同一脚本应得到 unknown-cause（仍 manual、仍只启动 1 次）。
+    Write-Host "[R2] 隔离配置首连失败（127.0.0.1:$port → 拒绝）→ -G 核验通过；按清理观察保守转人工、只启动 1 次" -ForegroundColor Cyan
     $env:WTOP_HOME = $dataHome; $env:WTOP_DIAG = '1'; $env:WTOP_RECONNECT = '1'; $env:WTOP_RECONNECT_MAX = '2'; $env:WTOP_RETRY_JITTER = '0'; $env:WTOP_NODE_OPTIMIZE = '0'
     Remove-Item Env:WTOP_TEST_FORCE_INTERACTIVE -ErrorAction SilentlyContinue
     $run2 = Invoke-Wtop -WtopArgs @('--session-id', 's-r2test01', 'ssh', 'sshfail')
     Check (-not $run2.TimedOut -and $run2.ExitCode -eq 255) 'R2 最终返回 255' "code=$($run2.ExitCode) timedOut=$($run2.TimedOut)"
     $evR2 = Read-JsonLines (Join-Path $dataHome 'logs\diag\s-r2test01.jsonl')
     $cs2 = @($evR2 | Where-Object { $_.event -eq 'ChildStarted' })
-    Check ($cs2.Count -eq 1) 'R2 清理未确认 → 只启动 1 次 SSH（不自动重试；05 解决泵回收前维持保守）' ("ChildStarted=" + $cs2.Count)
+    Check ($cs2.Count -eq 1) 'R2 只启动 1 次 SSH（不自动重试）' ("ChildStarted=" + $cs2.Count)
     $rs2 = @($evR2 | Where-Object { $_.event -eq 'RetryScheduled' })
-    Check ($rs2.Count -eq 0) 'R2 没有 RetryScheduled（cleanup-unconfirmed → 不自动重试）'
+    Check ($rs2.Count -eq 0) 'R2 没有 RetryScheduled（无可信证据 → 不自动重试）'
+    $cleanupEv = @($evR2 | Where-Object { $_.event -eq 'CleanupDone' })[0]
+    $cleanupState = if ($cleanupEv.action -eq 'unconfirmed') { 'Unknown' } elseif ($cleanupEv.action -eq 'failed') { 'Failed' } else { 'Clean' }
+    $expectedReason = switch ($cleanupState) { 'Failed' { 'cleanup-failed' } 'Unknown' { 'cleanup-unconfirmed' } default { 'unknown-cause' } }
     $ds2 = @($evR2 | Where-Object { $_.event -eq 'Decision' })
-    Check ($ds2.Count -eq 1 -and $ds2[0].action -eq 'manual' -and $ds2[0].reason -eq 'cleanup-unconfirmed' -and $ds2[0].retriesLimit -eq 2) 'R2 Decision：manual / cleanup-unconfirmed（retriesLimit=2 说明预算配置已读取）' ("a=$($ds2[0].action) r=$($ds2[0].reason) lim=$($ds2[0].retriesLimit)")
+    Check ($ds2.Count -eq 1 -and $ds2[0].action -eq 'manual' -and $ds2[0].reason -eq $expectedReason -and $ds2[0].retriesLimit -eq 2) "R2 Decision：manual / $expectedReason（清理观察=$cleanupState；retriesLimit=2 说明预算配置已读取）" ("a=$($ds2[0].action) r=$($ds2[0].reason) lim=$($ds2[0].retriesLimit) cleanup=$($cleanupEv.action)/$($cleanupEv.pump)")
     $end2 = @($evR2 | Where-Object { $_.event -eq 'SessionEnded' })
-    Check ($end2.Count -eq 1 -and $end2[0].reason -eq 'cleanup-unconfirmed') 'R2 SessionEnded reason=cleanup-unconfirmed' ("reason=" + $end2[0].reason)
+    Check ($end2.Count -eq 1 -and $end2[0].reason -eq $expectedReason) "R2 SessionEnded reason=$expectedReason（恰 1 条）" ("reason=" + $end2[0].reason)
     Check ((@($evR2 | Where-Object { $_.event -eq 'TransportFault' } | ForEach-Object { $_.transport }) -contains 'refused')) 'R2 TransportFault 记为 refused（只记类别，不记原文）'
-    Check ($run2.StdOut -match '已停止 · 本地清理未确认完成' -and $run2.StdOut -match '已用 0/2 次') 'R2 输出提示“已停止 · 本地清理未确认完成”并显示已用 0/2 次 + 手动重试方式' (($run2.StdOut -split "`n" | Where-Object { $_ -match '\[wtop\]' } | Select-Object -Last 2) -join ' ').Trim()
+    $expectText = switch ($expectedReason) {
+        'cleanup-unconfirmed' { '已停止 · 本地清理未确认完成' }
+        'cleanup-failed' { '已停止 · 本地清理失败' }
+        'unknown-cause' { '已停止 · 本次连接仅支持手动重试（断开原因未确认）' }
+        'cause-unconfirmed' { '已停止 · 本次连接仅支持手动重试（没有可信的传输中断证据）' }
+        default { '已停止' }
+    }
+    Check ($run2.StdOut.Contains($expectText) -and $run2.StdOut -match '已用 0/2 次') "R2 输出提示与原因一致（$expectText）并显示已用 0/2 次 + 手动重试方式" (($run2.StdOut -split "`n" | Where-Object { $_ -match '\[wtop\]' } | Select-Object -Last 2) -join ' ').Trim()
+    Check ($run2.StdOut.Contains('仅支持手动重试（自动重连暂停）')) 'R2 启动提示：连接前说明当前仅支持手动重试（自动重连暂停）' ''
     Check (@($evR2 | Where-Object { $_.event -eq 'AuthRequested' }).Count -eq 0) 'R2 连接被拒前无提示 → 无 AuthRequested（没有误代填）'
     $logAll = Get-Content -LiteralPath (Join-Path $dataHome 'logs\wtop.log') -Raw -Encoding UTF8
     Check ($logAll -match "profile=sshfail .* kind=InteractiveSsh autoFill=True route=direct reason=interactive-verified") 'R2 隔离配置经 -G 核验：wtop.log 记 kind=InteractiveSsh autoFill=True route=direct reason=interactive-verified' ''
-
     # ---------- R3：WTOP_RECONNECT=0 → 只启动 1 次 ----------
     Write-Host '[R3] WTOP_RECONNECT=0（总停止开关）→ 交互式首连失败也只启动 1 次' -ForegroundColor Cyan
     $env:WTOP_RECONNECT = '0'; $env:WTOP_RECONNECT_MAX = '2'; $env:WTOP_RETRY_JITTER = '0'
@@ -168,6 +180,15 @@ exit 255
     Check ($dr3.Count -eq 1 -and $dr3[0].reason -eq 'auto-reconnect-off' -and $dr3[0].action -eq 'stop') 'R3 Decision auto-reconnect-off / stop' ("reason=" + $dr3[0].reason)
     Check (@($evR3 | Where-Object { $_.event -eq 'RetryScheduled' }).Count -eq 0) 'R3 无 RetryScheduled'
     Check (@($evR3 | Where-Object { $_.event -eq 'SessionEnded' }).Count -eq 1 -and @($evR3 | Where-Object { $_.event -eq 'SessionEnded' })[0].reason -eq 'auto-reconnect-off') 'R3 SessionEnded 恰 1 条（reason=auto-reconnect-off）'
+    # ---------- R4/A9：旧 WTOP_RECONNECT_MAX=0 → 有限默认 5 + 迁移提示（运行期） ----------
+    Write-Host '[R4/A9] WTOP_RECONNECT_MAX=0 → 有限默认 5 + 迁移提示；不无限重试' -ForegroundColor Cyan
+    $env:WTOP_HOME = $dataHome; $env:WTOP_DIAG = '1'; $env:WTOP_RECONNECT = '1'; $env:WTOP_RECONNECT_MAX = '0'; $env:WTOP_RETRY_JITTER = '0'; $env:WTOP_NODE_OPTIMIZE = '0'
+    $run9 = Invoke-Wtop -WtopArgs @('--session-id', 's-r4max0001', 'run', 'fake', '--', 'pwsh', '-NoProfile', '-File', $child, (Join-Path $sandbox 'counter-max0.txt'))
+    Check (-not $run9.TimedOut -and $run9.ExitCode -eq 255) 'A9 MAX=0：会话正常返回 255（未超时）' "code=$($run9.ExitCode)"
+    Check ($run9.StdOut.Contains('原 WTOP_RECONNECT_MAX=0') -and $run9.StdOut.Contains('已改为有限默认') -and $run9.StdOut.Contains('最多 5 次') -and $run9.StdOut.Contains('要关闭自动重连请用 WTOP_RECONNECT=0')) 'A9 MAX=0：运行期输出迁移提示（旧无限 → 有限默认 5；关闭自动重连用 WTOP_RECONNECT=0）' ''
+    $ev9 = Read-JsonLines (Join-Path $dataHome 'logs\diag\s-r4max0001.jsonl')
+    $dec9 = @($ev9 | Where-Object { $_.event -eq 'Decision' })
+    Check ($dec9.Count -eq 1 -and $dec9[0].retriesLimit -eq 5 -and $dec9[0].action -eq 'stop' -and $dec9[0].reason -eq 'one-shot-mode') 'A9 MAX=0：预算按 5 生效（retriesLimit=5）、OneShot 仍 stop/one-shot-mode（不会无限重试）' ("lim=$($dec9[0].retriesLimit) r=$($dec9[0].reason)")
 }
 catch {
     $abortError = $_

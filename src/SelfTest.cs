@@ -2003,6 +2003,71 @@ internal static class SelfTest
             }
         }
 
+        Console.WriteLine("[25] R4：清理失败 vs 原因未确认（两条分开断言）/ MAX=0 迁移提示 / 两种限制可辨别 / 中英文案");
+        {
+            var oldLang = I18n.Lang;
+            I18n.Load("zh");
+            try
+            {
+                RetryPolicy P() => new RetryPolicy { Jitter = false };
+                RetryFacts F(CleanupState cleanup, TargetEvidence target, FaultTrust ft = FaultTrust.None, string? fault = null) => new RetryFacts
+                {
+                    ExitCodeKnown = true, ExitCode = 255, Cleanup = cleanup, CommandKind = CommandKind.InteractiveSsh, AutoReconnect = true,
+                    Target = target, TargetConfirmedAtMs = null, DisconnectAtMs = 1000, TransportFault = fault, FaultTrust = ft,
+                };
+                // (1) 清理失败 → 本地异常（cleanup-failed；不是网络原因未确认）
+                var o1 = new RetryBudget(P(), () => 1000).Decide(F(CleanupState.Failed, TargetEvidence.Trusted, FaultTrust.Trusted, "timeout"));
+                Check(o1.Action == RetryAction.Manual && o1.Reason == "cleanup-failed", "R4-A2a 清理失败 → manual/cleanup-failed（本地异常；即使目标/故障证据齐全也不重开）", $"{o1.Action}/{o1.Reason}");
+                // (2) 清理成功但仅有 255 / 只有终端文本 → 原因未确认（manual；不是本地清理问题）
+                var o2 = new RetryBudget(P(), () => 1000).Decide(F(CleanupState.Clean, TargetEvidence.Unknown));
+                var o3 = new RetryBudget(P(), () => 1000).Decide(F(CleanupState.Clean, TargetEvidence.TerminalOnly, FaultTrust.TerminalOnly, "timeout"));
+                Check(o2.Action == RetryAction.Manual && o2.Reason == "unknown-cause" && o3.Action == RetryAction.Manual && o3.Reason == "terminal-evidence-only",
+                    "R4-A2b 清理成功但仅有 255（无证据 / 仅终端文字）→ manual unknown-cause / terminal-evidence-only（原因未确认，不是本地清理问题）", $"{o2.Reason}/{o3.Reason}");
+                var msgCleanup = Program.StopManualMessage(o1, "demo");
+                var msgCause = Program.StopManualMessage(o2, "demo");
+                Check(msgCleanup != msgCause && msgCleanup.Contains("本地清理失败") && msgCause.Contains("断开原因未确认") && !msgCause.Contains("本地清理"),
+                    "R4 文案：本地清理失败 与 断开原因未确认 是两条不同提示", msgCause);
+                // MAX=0 迁移提示（R4-A9）
+                var oldMax = Environment.GetEnvironmentVariable("WTOP_RECONNECT_MAX");
+                var oldJit = Environment.GetEnvironmentVariable("WTOP_RETRY_JITTER");
+                try
+                {
+                    Environment.SetEnvironmentVariable("WTOP_RECONNECT_MAX", "0");
+                    Environment.SetEnvironmentVariable("WTOP_RETRY_JITTER", "0");
+                    var pol = RetryPolicy.FromEnvironment(out var note);
+                    Check(pol.MaxExtra == 5 && note is not null && note.Contains("5") && note.Contains("WTOP_RECONNECT=0"),
+                        "R4-A9 旧 WTOP_RECONNECT_MAX=0（无限）→ 有限默认 5 + 迁移提示（要关闭自动重连用 WTOP_RECONNECT=0）", $"{pol.MaxExtra} {note}");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("WTOP_RECONNECT_MAX", oldMax);
+                    Environment.SetEnvironmentVariable("WTOP_RETRY_JITTER", oldJit);
+                }
+                // 限制原因可辨别：limit-reached vs rolling-limit 的文案不同
+                var limitMsg = Program.StopManualMessage(new RetryOutcome(RetryAction.Manual, "limit-reached", RetriesUsed: 5, RetriesLimit: 5), "demo");
+                var rollingMsg = Program.StopManualMessage(new RetryOutcome(RetryAction.Manual, "rolling-limit", RollingUsed: 10, RollingMax: 10, RollingWindowSec: 600), "demo");
+                Check(limitMsg != rollingMsg && limitMsg.Contains("已达上限") && rollingMsg.Contains("滚动上限"),
+                    "R4-A6 文案：连续上限（已达上限 N/M）与滚动上限（10 分钟内已用 X/Y）可辨别", limitMsg + " | " + rollingMsg);
+                // 中英文案键一致 + 关键措辞
+                var zh = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "locale", "zh.json"), Encoding.UTF8));
+                var en = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "locale", "en.json"), Encoding.UTF8));
+                var keys = new[] { "stop.auth", "stop.cleanupFailed", "stop.cleanupUnconfirmed", "stop.unknownCause", "stop.causeUnconfirmed", "stop.terminalOnly", "stop.limit", "stop.rolling", "stop.hint", "gui.manualOnlyNote", "start.manualOnly", "gui.dlg.reconnectCheck", "gui.dlg.nodeOptimizeCheck", "gui.err.copyFailed" };
+                var missing = new List<string>();
+                foreach (var k in keys) { if (!zh.RootElement.TryGetProperty(k, out _) || !en.RootElement.TryGetProperty(k, out _)) missing.Add(k); }
+                Check(missing.Count == 0, "R4-A9 中英文案键齐全（stop.* / 手动重试提示 / 暂停标注 / GUI 错误）", string.Join(",", missing));
+                Check(zh.RootElement.GetProperty("stop.auth").GetString() == "认证未通过，请检查当前登录步骤。" && en.RootElement.GetProperty("stop.auth").GetString()!.Contains("check the current login step"),
+                    "R4 认证提示：中文“认证未通过，请检查当前登录步骤。”/ 英文同义（不推断种子过期）");
+                Check(zh.RootElement.GetProperty("start.manualOnly").GetString()!.Contains("自动重连暂停") && en.RootElement.GetProperty("start.manualOnly").GetString()!.Contains("auto-reconnect paused")
+                    && zh.RootElement.GetProperty("gui.manualOnlyNote").GetString()!.Contains("仅支持手动重试") && en.RootElement.GetProperty("gui.manualOnlyNote").GetString()!.Contains("only manual retry"),
+                    "R4-A9 手动重试说明：中英文都说明自动重连暂停且自动填写不受影响", "");
+                Check(zh.RootElement.GetProperty("gui.manualOnlyNote").GetString()!.Contains("自动填写认证材料不受影响") && en.RootElement.GetProperty("gui.manualOnlyNote").GetString()!.Contains("credential fill is unaffected"),
+                    "R4-A9 文案：禁自动重试不等于禁自动填写（中英文都写明自动填写不受影响）", "");
+                Check(zh.RootElement.GetProperty("stop.cleanupUnconfirmed").GetString()!.Contains("本地问题，不是网络掉线") && en.RootElement.GetProperty("stop.cleanupUnconfirmed").GetString()!.Contains("not a network drop"),
+                    "R4 文案：本地清理未确认明确标为本地问题、不是网络掉线（中英文）");
+            }
+            finally { I18n.Load(oldLang); }
+        }
+
         Console.WriteLine();
         if (failed == 0)
         {

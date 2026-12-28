@@ -309,6 +309,10 @@ public static class Program
             execCommand = AugmentKeepAlive(command);   // 非交互一次性命令：保持原字符串路径（仍只对 ssh 命令补保活）
         }
 
+        // R4：临时只能手动恢复——在发起连接前就告诉用户；自动填写认证材料不受影响（WTOP_RECONNECT=0 只停自动重试）。
+        if (sshMode)
+            Console.Write("\r\n[wtop] " + I18n.T("start.manualOnly") + "\r\n");
+
         return RunProxied(snapshot, execCommand, decision);
     }
 

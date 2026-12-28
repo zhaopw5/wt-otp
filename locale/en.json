@@ -79,9 +79,9 @@
   "gui.dlg.clearPassword": "Clear saved password",
   "gui.dlg.advanced": "Advanced (optional)",
   "gui.dlg.reconnect": "Keep-alive",
-  "gui.dlg.reconnectCheck": "Reconnect automatically when SSH drops (password/OTP still filled in)",
+  "gui.dlg.reconnectCheck": "Reconnect automatically when SSH drops (paused in this build: manual retry only; does not affect password/OTP auto-fill)",
   "gui.dlg.nodeOptimize": "Multi-node",
-  "gui.dlg.nodeOptimizeCheck": "Experimental: pick the fastest lxplus node; switch node on reconnect (ssh commands only)",
+  "gui.dlg.nodeOptimizeCheck": "Experimental: lxplus multi-node selection + failover reconnect (paused; kept only for migration hints)",
   "gui.dlg.patterns": "OTP prompt words (| separated)",
   "gui.dlg.pwPatterns": "Password prompt words (| separated)",
   "gui.dlg.save": "Save",
@@ -112,5 +112,7 @@
   "stop.retryHint": "; manual retry: run wtop ssh {0}",
   "gui.err.copyFailed": "Copy failed ({0})",
   "gui.err.openInstallFailed": "Failed to open install folder ({0})",
-  "gui.err.openLogsFailed": "Failed to open logs folder ({0})"
+  "gui.err.openLogsFailed": "Failed to open logs folder ({0})",
+  "gui.manualOnlyNote": "This build: after a disconnect only manual retry is available (auto-reconnect paused). Automatic credential fill is unaffected.",
+  "start.manualOnly": "Manual retry only (auto-reconnect paused). Authentication prompts are still auto-filled."
 }

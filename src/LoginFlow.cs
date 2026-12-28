@@ -318,8 +318,9 @@ internal sealed class LoginFlow
         LastMatchedPattern = otpPat;
         if (OtpSent)
         {
-            // 已发过验证码、又出现“像提示”的验证码行 → 被拒 / 种子过期（普通 announcement 不在此列）。
-            Reject("auth rejected: verification prompt appeared again after injecting code (code rejected / seed outdated?)");
+            // 已发过验证码、又出现“像提示”的验证码行 → 认证被拒（普通 announcement 不在此列）。
+            // 没有独立证据时不推断“种子过期/时间不同步”等具体原因（R4）；用户文案只说检查当前登录步骤。
+            Reject("auth rejected: verification prompt appeared again after injecting code (code rejected)");
             return true;
         }
         if (!AutoFillAllowed)

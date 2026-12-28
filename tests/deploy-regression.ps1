@@ -16,13 +16,20 @@
       T8  恢复记录损坏/无效（坏 JSON、越界路径）→ 保留现场并明确报错，不删不改
 
   全部在项目下 .tmp-deploytest-<时间>\ 的临时 Target 里做：
+    · 夹具来自**本轮构建生成的非生产产物**（默认 gui\bin\Release\net10.0-windows\win-x64，或 -FixtureDir 显式指定；
+      不再复制工作区 app\）；缺夹具时输出“部署回归未测”并以 exit 2 结束（不算通过）；
     · 不碰真实 app\data（档案只用假内容 OLD-PROFILE-CONTENT / NEW-USER-SAVE）；
     · 不刷新桌面快捷方式（-NoShortcut）；不启动 GUI；不部署真实安装目录。
 #>
+param([string]$FixtureDir = '')
 $ErrorActionPreference = 'Stop'
 $proj = Split-Path -Parent $PSScriptRoot
 $deploy = Join-Path $proj 'deploy.ps1'
-$appDir = Join-Path $proj 'app'
+$fixtureDir = if ($FixtureDir) { $FixtureDir } else { Join-Path $proj 'gui\bin\Release\net10.0-windows\win-x64' }
+if (-not (Test-Path -LiteralPath (Join-Path $fixtureDir 'wtop-gui.exe')) -or -not (Test-Path -LiteralPath (Join-Path $fixtureDir 'wtop.exe'))) {
+    Write-Host ("部署回归未测：缺少本轮构建的非生产夹具（{0} 需含 wtop.exe 与 wtop-gui.exe）。先 dotnet build .\gui\wtop-gui.csproj -c Release，或用 -FixtureDir 显式指定。" -f $fixtureDir) -ForegroundColor Yellow
+    exit 2
+}
 $sandbox = Join-Path $proj ('.tmp-deploytest-' + (Get-Date -Format 'HHmmss'))
 New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
 
@@ -35,7 +42,7 @@ function Check([bool]$ok, [string]$name, [string]$detail = '') {
 function New-FakeTarget([string]$name) {
     $tgt = Join-Path $sandbox $name
     New-Item -ItemType Directory -Path $tgt -Force | Out-Null
-    Get-ChildItem $appDir -Force | Where-Object {
+    Get-ChildItem $fixtureDir -Force | Where-Object {
         $_.Name -ne 'data' -and $_.Name -notlike '*.old-*' -and $_.Name -notlike '.deploy-recovery-*'
     } | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $tgt $_.Name) -Recurse -Force

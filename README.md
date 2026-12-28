@@ -352,7 +352,7 @@ wtop --lang zh list      # 只影响本次调用
      `$ # > % ~ ❯ ➜ → » λ` 结尾）。只有它让调用方记 `everHealthy`、允许掉线重连；
    - `AuthRejected` / `AuthRejectedReason` —— 明确认证拒绝（`Permission denied` / `Authentication failed` /
      `Login incorrect` / `Too many authentication failures` / `Access denied` / `Invalid verification code` …，
-     或**同种提示再次出现**：密码提示再来 = 自动密码被拒；验证码提示再来 = 验证码被拒/种子过期）；
+     或**同种提示再次出现**：密码提示再来 = 自动密码被拒；验证码提示再来 = 验证码被拒）；没有独立证据时不推断“种子过期/时间不同步”等具体原因，用户提示只说“认证未通过，请检查当前登录步骤。”
    - `StopReason` —— 自动填充停止原因（可能先是窗口到期，后来又观察到 AuthRejected，两个都保留在日志里）。
 4. **没有保存密码就不发密码**：档案 `Password` 为 null 或空串时，仍识别“密码提示”（参与歧义判定、
    记 `PasswordPromptSeen`，日志 `password prompt seen (…) but no password saved -> not injecting`），
@@ -370,9 +370,7 @@ wtop --lang zh list      # 只影响本次调用
 8. **注入任务可取消、写前复查**：密码/验证码写入在后台任务里做（`Totp.NowFresh(..., ct)` 等时间窗可被取消）；
    状态机一停（会话/被拒/超时/连接结束）→ `InjectionGate.Cancel()`；真正 `WriteInput` 前在锁内复查
    `flow.CanAutoFill` + 取消标志（`TryWrite`）；`Feed`/`Tick` 与写入共用同一把锁。
-9. 退出后要不要重连由 `DecideAfterExit()` 判定（纯函数）：认证被拒 → 退出；从没登录过且连提示都没见到
-   （多半节点连不上）且开了节点择优 → 换节点重试（≤3 次）；只有「确认进入过会话（本次或之前）」才按掉线
-   重连；`autoReconnect` 关 / 到达 `maxReconnect` / exit 0 → 退出。
+9. 退出后是否重连由 `RetryPolicy` / `RetryBudget` 判定（纯逻辑）：**自动重试只在两条肯定路径之一成立时允许**（本轮可信目标确认 + 可信暂时传输故障；或同一恢复计划内、凭据/手输/拒绝/认证不明之前的可信暂时传输故障）。终端文字（`Last login`/提示符/`Connection timed out`）只算 `TerminalOnly` 线索，退出码 255 和“没看到拒绝”都不能授权；旧 `everHealthy` 不再授权。当前没有可信来源 → 一律手动（详见 §防断连与自动重连）。
 10. **超时后仍“观察提示”**（第四轮复审 P1）：`AutoFillAllowed=false` 只表示不再发送；窗口到期后
     `ProcessText`/`Tick` 仍继续做整行分类 —— 若再次出现“已自动发过的凭据”的提示（重复 `Password:` /
     重复 `Your 2nd factor`）→ 记 `AuthRejected`（即使没有任何 `Permission denied`）。未保存密码/用户手输的
@@ -408,52 +406,55 @@ wtop --lang zh list      # 只影响本次调用
   debug 会漏到终端）；
 - `AnsiTextFilter` 只做“哪些字节是可见文字”的过滤，不模拟终端屏幕（不处理退格重绘、宽字符等）。
 
-日志里对应：`child exited code=… sessionEntered=… authRejected=… authRejectedReason=… passwordSent=… otpSent=… autoFillAllowed=… everHealthy=… stop=…`、
-`session entered (…) -> auto-fill disabled`、`auth rejected: … -> 不再自动重连`、
-`auth rejected (observed after auto-fill stopped: auto-fill window expired (60s)) : … -> 不再自动重连`、
-`auto-fill stopped: …`、`password prompt seen (…) but no password saved -> not injecting (user types it)`、
-`otp inject cancelled / otp inject skipped: …`、`exit: authentication rejected (…) -> no auto-reconnect`。
-`wtop selftest` 的 [9]/[9b]/[10]–[17] 覆盖这些场景（状态机、发送集成、控制序列、整块/分块一致）。
+日志里对应：`child exited code=… exitKnown=… sessionEntered=… authRejected=… session=…s cleanup=…`、
+`session entered (…) -> auto-fill disabled`、`auth rejected … -> 不再自动重连`、
+`… write complete (local only)` / `write short` / `write failed` / `write cancelled` / `write result unknown`、
+`password prompt seen (…) but no password saved -> not injecting (user types it)`、`auto-fill stopped: …`。
+诊断事件（docs/01，R3）在 `logs\diag\<sessionId>.jsonl`：`ChildStarted/ChildExited`、`PumpEnded{pump,phase,action}`、`AuthRequested{phase=queued}`、`AuthDeliveryResult{action=written|short-write|write-failed|cancelled|skipped|unknown}`、`CleanupDone`、`Decision`、`SessionEnded`（每个 attempt 最多一条 Decision/SessionEnded）。
+`wtop selftest` 的 [9]/[9b]/[10]–[24] 覆盖这些场景（状态机、发送集成、写入结果、控制序列、整块/分块一致）。
 
-## 防断连与自动重连（docs/02 起）
+## 防断连与自动重连（docs/02；R1–R3 复审判定后）
 
-SSH 空闲连接容易被中间 NAT/防火墙清掉。docs/02「首批修补」把重连改成**可核实、有限、可取消**，同时改了两处旧行为：
+> **当前实际能力（2026-12，R1–R4 之后）**：生产路径**一律只手动重试，自动重连 0 次**。
+> 自动重试需要“本轮可信目标确认 + 可信暂时传输故障证据”；当前没有可信适配器（终端文字最多算线索），
+> `RetryFacts.Target` 只能是 `TerminalOnly`/`Unknown`、`TargetConfirmedAtMs` 恒为 null → `RetryPolicy` 一律返回 **Manual**。
+> 预算、退避、滚动窗口、取消等待等逻辑已实现并有虚拟时钟测试；`WTOP_RECONNECT*` 只影响“资格与预算”，
+> 不会让当前版本自动重连。05（终端生命周期）与 07（可信传输/目标证据）通过前保持手动。
+> 用户侧说明：选择连接前 GUI 底部固定提示；`wtop ssh` 启动时打印“仅支持手动重试（自动重连暂停）—— 本次连接仍会按提示自动填写认证材料”。
 
-1. **保活**（docs/02 未改；docs/04 会改成默认继承 OpenSSH 配置）：连接命令是 `ssh ...` 时仍自动补
-   `-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=60`
-   （命令里已写 `ServerAliveInterval` 就不动；不是 ssh 命令不动）。
-2. **自动重连（新规则：`RetryPolicy` / `RetryTracker`，临时「保守模式」）** —— 只对**明确受支持的交互式 ssh 档案**生效
-   （`wtop ssh <档案>`：命令是 `ssh …` 且没有远程命令/转发/`-N`/`-T`/`-n`/`-f`）；`wtop run …`、带远程命令、转发、未知命令
-   一律 **OneShot**：只跑一次、不代填、不自动重试。规则（首个命中即止）：
-   - `exit != 255` / 认证被拒 → **停**（不自动重试）；
-   - 非受支持的交互式档案（OneShot）→ **停**（只跑一次）；
-   - `profile.AutoReconnect=false` 或 `WTOP_RECONNECT=0` → **停**（统一停止开关）；
-   - **清理未确认**（旧进程/输出泵/输入泵没有确认结束）→ **交人工**（`cleanup-incomplete`）。**当前 ConPTY 后端就是这样**：
-     旧实现里输出泵在伪控制台关闭之前 `Join(1500)` 会超时、输入泵还阻塞在控制台读 → 实机上 255 之后一律 `cleanup-incomplete`
-     转人工（**暂时只能手动恢复**，docs/02 允许的能力限制；05 重做终端生命周期后才启用预算内自动重试）。
-     策略层的重试/预算逻辑已实现并有虚拟时钟测试；
-   - 档案指纹变了 / 不可读 → **交人工**（`ProfileStore.Fingerprint` = 档案密文 SHA-256，临时保守版 revision；重试前重读比较，变了转人工；
-     每次重试都**重新读档案**，新尝试不沿用旧密码/旧种子）；
-   - 本轮**碰过凭据**（提示出现 / 已发 / 已排队）或**手工输入过**、但本轮没确认进入会话 → **交人工**（不重复提交）；
-   - 之前成功过、本轮只有 255 没有成功证据 → **交人工**（`unknown-drop`；**不再用 `everHealthy` 授权重试**）；
-   - 预算（默认）：每连续故障期最多 **5 次**额外启动（初次不算）、等待 **2/4/8/16/30 秒**、默认 ±15% 抖动（`WTOP_RETRY_JITTER=0` 关）、
-     **连续在线 ≥60 秒**才重置连续计数（<60s 短连接不重置）、滚动 **10 分钟**最多 10 次额外启动；超限 → 交人工（显示已用/上限）；
-   - `WTOP_RECONNECT_MAX=N` 调额外启动上限（默认 5）；**`WTOP_RECONNECT_MAX=0` 是旧的「无限」→ 现在按有限默认 5 并提示
-     「原无限已改为有限默认」**（关闭自动重连请用 `WTOP_RECONNECT=0`）。
-   - 等待可取消：`Ctrl+C` 立刻取消（取消与等待结束同刻 → 取消优先，绝不再启动下一轮）；取消返回 130。
-   - 提示（中/英，`locale\*.json` 的 `stop.*`）：`已停止 · 需要手动认证` / `已停止 · 原因未确认` / `已停止 · 已达上限（已用 N/M 次）` /
-     `已停止 · 档案已变更或不可读` / `已停止 · 本地清理未确认完成`，都附「已用 N/M 次。手动重试：重新运行 wtop ssh <档案>」。
-   - 退出码：返回最后一次子进程的退出码（用户取消除外：130）。
-3. **断线取证**：不再记 ssh 报错原文、不再记 `probe at disconnect`（硬编码 lxplus:22 / baidu:80 的 TCP 探测已删）；
-   改为诊断事件 `TransportFault` 类别（`timeout/reset/closed/refused/unreachable/brokenpipe/unknown`，只记类别）。
+1. **保活**（docs/02 未改；docs/04 再改默认继承 OpenSSH 配置）：`wtop ssh <档案>` 的命令是 `ssh …` 时仍补
+   `-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=60`（已有 `ServerAliveInterval` 不重复；不是 ssh 不动）。
+2. **命令分类（R2）**：只有 `wtop ssh <档案>` 且**没有附加参数**、argv 通过严格白名单、并且 `ssh -G`（隔离、只读、3 秒超时、失败→未知）给出的有效配置是
+   `RemoteCommand` 空、`SessionType=default/shell`、`RequestTTY≠no/false`、`ForwardX11=no`、且 route=direct 时，才记为
+   `InteractiveSsh + AutoFill=true + AutoRetry=true`（**资格候选**；实际写入/重试仍受其他规则约束）。
+   `wtop run`、带远程命令、转发、`-N/-T/-X`、组合短选项、`-o` 非交互项、未知选项、无法解析、CLI 附加参数 → **OneShot**（只跑一次、不代填、不重试）。
+   未验证/未知配置 → `InteractiveSsh` 但 `AutoFill=false / AutoRetry=false`（只保留手动连接）。`-J`/`ProxyJump`/`ProxyCommand` 等多跳本轮也只保留手动连接（`jump-manual`/`proxy-command-manual`）。
+3. **退出后的判定（R1，顺序即优先级）**：
+   - 取消（用户）→ 停；`退出码未知 / 等待失败 / 通道故障` → **本地错误** `local-error`（交人工；退出码未知返回 1，不按 0/255 处理）；
+   - `exit != 255` → 停；认证被拒 → 停（用户文案：“认证未通过，请检查当前登录步骤。”）；OneShot → 停；`profile.AutoReconnect=false` 或 `WTOP_RECONNECT=0` → 停；
+   - 清理 `Failed` → 人工 `cleanup-failed`；清理 `Unknown` → 人工 `cleanup-unconfirmed`（**本地问题，不是网络掉线**；当前 ConPTY 输出泵 Join 超时即属此类，05 解决前保持手动）；
+   - 档案快照版本变了/不可读 → 人工 `profile-changed`（`TryReadSnapshot`：同一次读取算版本+解密；等待后重读校验，变了转人工，不混用旧命令与新凭据）；
+   - 本轮碰过凭据（提示出现/已发/已排队）或手工输入过、但本轮没有可信目标确认 → 人工 `credentials-unconfirmed`；认证结果未知 → 人工 `auth-outcome-unknown`；
+   - **证据资格（只有两条肯定路径）**：A) 本轮 `Target=Trusted` 且有确认时刻 + 可信暂时传输故障（`FaultTrust=Trusted`）；B) 同一恢复计划内、在凭据/手输/拒绝/认证不明之前出现可信暂时传输故障。
+     终端文字（`Last login`/shell 提示符/`Connection timed out` 等）只是 `TerminalOnly` 线索，**永不授权**；退出码 255 和“没看到拒绝”也不授权；首次只见 255 不建恢复计划；旧 `everHealthy` 不再授权；
+   - 只有通过资格后才看预算：每连续故障期最多 **5 次**额外启动（`WTOP_RECONNECT_MAX=N` 可改；默认等待 **2/4/8/16/30 秒**、默认 ±15% 抖动（`WTOP_RETRY_JITTER=0` 关））；滚动 **10 分钟**最多 10 次额外启动；先命中连续上限 → `limit-reached`，否则滚动上限 → `rolling-limit`（提示分别显示“已达上限（已用 N/M 次）”与“滚动上限（N 分钟内已用 X/Y 次额外启动）”，用户可辨别）；
+   - 稳定重置只在可信目标确认时计算 `DisconnectAtMs − TargetConfirmedAtMs ≥ 60,000ms`（59,999 不重置）；等待/清理时长不进公式；当前生产无 Trusted 来源 → 不触发；
+   - 预约与实际启动分开：`TryReserve`（预约）→ 等待后可取消 → `TryConsume`（锁内最终许可，取消优先）→ `OnChildStarted` 才 `CommitLaunch`；取消/改档/预约失效只发 `RetryCancelled`+`SessionEnded`（**没有第二条本轮 Decision**），预约不计启动；
+   - 等待可取消：`Ctrl+C` 立刻取消（取消与等待结束同刻 → 取消优先，绝不再启动下一轮）；取消返回 130；
+   - `WTOP_RECONNECT_MAX=0` 是旧的“无限”→ 现按有限默认 5 并提示“原无限已改为有限默认：最多 5 次额外启动。要关闭自动重连请用 WTOP_RECONNECT=0。”；
+   - **`WTOP_RECONNECT=0` 只停自动重试，不停自动填写密码/验证码**（自动填写由命令/配置核验 + 认证请求状态决定）；
+   - 提示（中/英，`locale\*.json` 的 `stop.*`）：`已停止 · 本地清理失败（本地问题，不是网络掉线）` / `…本地清理未确认完成（本地问题，不是网络掉线）` / `已停止 · 本次连接仅支持手动重试（断开原因未确认）` / `…（没有可信的传输中断证据）` / `…（只确认了跳板，最终目标未确认）` / `…（只有终端文字证据，未确认最终目标）` / `认证未通过，请检查当前登录步骤。` 等，都附「已用 N/M 次。手动重试：重新运行 wtop ssh <档案>」；
+   - 退出码：返回最后一次子进程的退出码（退出码未知 → 1；用户取消除外：130）。
+4. **断线取证（docs/01 + R3）**：不再记 ssh 报错原文、不再做硬编码 TCP 探测；只记 `TransportFault` 类别（`timeout/reset/closed/refused/unreachable/brokenpipe/unknown`），且标 `source=terminal/trusted=false`。
+   诊断事件在 `logs\diag\<sessionId>.jsonl`：`atMs` 在检测点取时间（写盘延迟不改发生时间）、`PumpEnded` 按泵/阶段拆分（`end=eof|read-failed|closed|not-observed`；`join=joined|timeout`）、写入结果 `AuthDeliveryResult{action=written|short-write|write-failed|cancelled|skipped|unknown}`（只有 `written` 表示本地完整写入，不代表远端收到/认证通过/进入目标）；每个 attempt 最多一条 `Decision`/`SessionEnded`。
 
-- 开关：编辑器「断线自动重连」复选框（`AutoReconnect`，默认开）；`WTOP_RECONNECT=0` 总停止；`WTOP_RECONNECT_MAX=N`；`WTOP_RETRY_JITTER=0`。
+- 开关：编辑器「断线自动重连」复选框与「多节点」复选框在当前版本**禁用**（只保留旧档案字段与迁移提示）；`WTOP_RECONNECT=0` 总停止自动重试（**不停自动填写**）；`WTOP_RECONNECT_MAX=N`；`WTOP_RETRY_JITTER=0`。
 
 ## 节点择优（`NodeOptimize`）—— docs/02 起已暂停
 
 `lxplus` 多节点择优 / 重连换节点在 docs/02 起**暂停**：不再自动选点、不再对候选地址测速、不再往 `logs\` 写 `ssh-node-pick-*.cfg`。
-档案字段 `NodeOptimize` 保留只用于迁移提示；`NodePicker.cs` 留作测试。是否/如何恢复见 docs/04（默认关闭；恢复需证明配置/主机校验等价）。
-
+GUI 编辑器里的「多节点」复选框已禁用并标注“已暂停，不再生效；仅保留旧档案迁移提示”；档案字段 `NodeOptimize` 保留只用于迁移提示；
+`NodePicker.cs` 留作测试。是否/如何恢复见 docs/04（默认关闭；恢复需证明配置/主机校验等价）。
 ## 已知限制
 
 - 只支持 `totp`，不支持 `hotp`；

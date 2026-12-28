@@ -79,9 +79,9 @@
   "gui.dlg.clearPassword": "清除已保存的密码",
   "gui.dlg.advanced": "高级（可选）",
   "gui.dlg.reconnect": "防断连",
-  "gui.dlg.reconnectCheck": "SSH 掉线后自动重连（密码/验证码照旧自动填）",
+  "gui.dlg.reconnectCheck": "SSH 掉线后自动重连（当前版本暂停：仅支持手动重试；不影响自动填密码/验证码）",
   "gui.dlg.nodeOptimize": "多节点",
-  "gui.dlg.nodeOptimizeCheck": "实验：lxplus 多节点择优（连延迟最低的节点）+ 掉线换节点重连（仅 ssh 命令）",
+  "gui.dlg.nodeOptimizeCheck": "实验：lxplus 多节点择优 + 掉线换节点重连（已暂停，不再生效；仅保留旧档案迁移提示）",
   "gui.dlg.patterns": "验证码提示词（用 | 分隔）",
   "gui.dlg.pwPatterns": "密码提示词（用 | 分隔）",
   "gui.dlg.save": "保存",
@@ -112,5 +112,7 @@
   "stop.retryHint": "；手动重试：重新运行 wtop ssh {0}",
   "gui.err.copyFailed": "复制失败（{0}）",
   "gui.err.openInstallFailed": "打开安装目录失败（{0}）",
-  "gui.err.openLogsFailed": "打开日志目录失败（{0}）"
+  "gui.err.openLogsFailed": "打开日志目录失败（{0}）",
+  "gui.manualOnlyNote": "当前版本：连接断开后仅支持手动重试（自动重连暂停）；自动填写认证材料不受影响。",
+  "start.manualOnly": "仅支持手动重试（自动重连暂停）—— 本次连接仍会按提示自动填写认证材料。"
 }

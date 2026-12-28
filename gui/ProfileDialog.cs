@@ -220,6 +220,10 @@ internal sealed class ProfileDialog : Form
         _lblAdv.Text = I18n.T("gui.dlg.advanced");
         _lblReconnect.Text = I18n.T("gui.dlg.reconnect");
         _chkReconnect.Text = I18n.T("gui.dlg.reconnectCheck");
+        // R4：当前版本断开后只支持手动重试（R1 证据规则下生产不会自动重连）；节点择优自 docs/02 起暂停。
+        // 两个开关只保留旧档案字段（保存时不改值），不再作为有效功能展示。
+        _chkReconnect.Enabled = false;
+        _chkNodeOpt.Enabled = false;
         _lblNodeOpt.Text = I18n.T("gui.dlg.nodeOptimize");
         _chkNodeOpt.Text = I18n.T("gui.dlg.nodeOptimizeCheck");
         _lblCodeCaption.Text = I18n.T("gui.dlg.code");

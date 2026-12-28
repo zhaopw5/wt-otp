@@ -281,6 +281,33 @@ try {
     $logText = Get-Content -LiteralPath (Join-Path $dataHome 'logs\wtop.log') -Raw -Encoding UTF8
     Check ($logText -match "profile=q1 .* kind=InteractiveSsh autoFill=True route=direct reason=interactive-verified") '正例：wtop.log kind=InteractiveSsh autoFill=True route=direct reason=interactive-verified' ''
 
+    # ================= 3c. WTOP_RECONNECT=0：只停自动重试，不停自动填写（R4-A9） =================
+    Write-Host '[3c] WTOP_RECONNECT=0：已验证交互仍注入 2 次；exit 255 → Decision=stop/auto-reconnect-off（禁重试 ≠ 禁代填）' -ForegroundColor Cyan
+    Add-FakeProfile 'q4' "ssh -F $cfgQuoted demo.invalid" $fakePw
+    Reset-TestHostEnv
+    $env:WTOP_TESTHOST_LOG = Join-Path $sandbox 'hostlog-q4.jsonl'
+    $env:WTOP_TESTHOST_MODE = 'interactive'
+    $env:WTOP_TESTHOST_EXPECT_PASSWORD = $fakePw
+    $env:WTOP_TESTHOST_RESULT = Join-Path $sandbox 'result-q4.jsonl'
+    $env:WTOP_TESTHOST_EXIT = '255'
+    Base-Env
+    $env:WTOP_RECONNECT = '0'
+    $r = Invoke-Wtop -WtopArgs @('--session-id', 's-r2i04', 'ssh', 'q4')
+    $recs = Read-JsonLines (Join-Path $sandbox 'hostlog-q4.jsonl')
+    $runs = @($recs | Where-Object { $_.mode -eq 'run' })
+    $res = Read-JsonLines (Join-Path $sandbox 'result-q4.jsonl')
+    $pwRes = @($res | Where-Object { $_.prompt -eq 'password' })[0]
+    $otpRes = @($res | Where-Object { $_.prompt -eq 'otp' })[0]
+    Check (-not $r.TimedOut -and $r.ExitCode -eq 255) 'R4/A9 WTOP_RECONNECT=0：仍按原退出码 255 结束' ("code=$($r.ExitCode)")
+    Check ($runs.Count -eq 1) 'R4/A9 WTOP_RECONNECT=0：只启动 1 次（不自动重试）' ("runs=$($runs.Count)")
+    Check ($pwRes.matched -eq $true -and $otpRes.sixDigits -eq $true) 'R4/A9 WTOP_RECONNECT=0：自动填写仍照常发生（密码与验证码都被测试宿主收到）'
+    $ev = Read-JsonLines (Join-Path $dataHome 'logs\diag\s-r2i04.jsonl')
+    $ad = @($ev | Where-Object { $_.event -eq 'AuthDeliveryResult' })
+    Check (@($ev | Where-Object { $_.event -eq 'AuthRequested' }).Count -eq 2 -and @($ad | Where-Object { $_.action -eq 'written' }).Count -eq 2) 'R4/A9 WTOP_RECONNECT=0：AuthRequested=2 / written=2（禁重试不等于禁代填）' ("AR=$(@($ev | Where-Object { $_.event -eq 'AuthRequested' }).Count) written=$(@($ad | Where-Object { $_.action -eq 'written' }).Count)")
+    $dec = @($ev | Where-Object { $_.event -eq 'Decision' })
+    Check ($dec.Count -eq 1 -and $dec[0].action -eq 'stop' -and $dec[0].reason -eq 'auto-reconnect-off') 'R4/A9 WTOP_RECONNECT=0：Decision=stop/auto-reconnect-off（开关生效）' ("a=$($dec[0].action) r=$($dec[0].reason)")
+    Check (@($ev | Where-Object { $_.event -eq 'RetryScheduled' }).Count -eq 0) 'R4/A9 WTOP_RECONNECT=0：无 RetryScheduled'
+
     # ================= 4. 已核实交互 + exit 255：保守判断不被跳过 =================
     Write-Host '[4] 已核实交互但退出 255：写流程真实发生，但无可信证据 → Decision=manual、不排队重试、只启动 1 次' -ForegroundColor Cyan
     Add-FakeProfile 'q2' "ssh -F $cfgQuoted demo.invalid" $fakePw
