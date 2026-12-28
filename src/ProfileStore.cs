@@ -155,18 +155,54 @@ public static class ProfileStore
     public static bool Exists(string name) => File.Exists(PathFor(name));
 
     /// <summary>
-    /// 档案密文文件的 SHA-256 指纹（docs/02 的临时 conservative revision；08 再换正式 revision）。
-    /// 重试前重读比较（只在本地内存比较，不落盘）；文件不存在/读不了 → null。
+    /// 档案快照：同一份密文字节算出的版本（SHA-256，内存里的临时 conservative revision；08 再换正式 revision）+ 解码后的档案。
+    /// 版本与档案必须来自同一次读取 —— 不允许“先读版本、再读档案”两次分开读（会混用旧命令与新凭据）。
     /// </summary>
-    public static string? Fingerprint(string name)
+    public sealed class ProfileSnapshot
     {
+        public required Profile Profile { get; init; }
+        public required string Version { get; init; }
+    }
+
+    public enum SnapshotError { None, NotFound, Unreadable, DecryptFailed, NameMismatch, Invalid }
+
+    /// <summary>单次读取快照：读取一次文件字节 → 对同一份字节算版本 → 解密 → 校验载荷标识 → 返回。失败明确返回错误，不产生空版本。</summary>
+    public static bool TryReadSnapshot(string name, out ProfileSnapshot? snapshot, out SnapshotError error)
+    {
+        snapshot = null;
         try
         {
             var path = PathFor(name);
-            if (!File.Exists(path)) return null;
-            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+            byte[] sealedBytes;
+            try { sealedBytes = File.ReadAllBytes(path); }
+            catch (FileNotFoundException) { error = SnapshotError.NotFound; return false; }
+            catch (DirectoryNotFoundException) { error = SnapshotError.NotFound; return false; }
+            catch { error = SnapshotError.Unreadable; return false; }
+
+            string version = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(sealedBytes));
+            byte[] json;
+            try { json = Dpapi.Unprotect(sealedBytes); }
+            catch { error = SnapshotError.DecryptFailed; return false; }
+
+            Profile? profile;
+            try
+            {
+                profile = JsonSerializer.Deserialize<Profile>(json, JsonOptions);
+            }
+            catch { error = SnapshotError.DecryptFailed; return false; }
+            finally { Array.Clear(json); }
+
+            if (profile is null) { error = SnapshotError.DecryptFailed; return false; }
+            if (!string.Equals(profile.Name, name, StringComparison.OrdinalIgnoreCase)) { error = SnapshotError.NameMismatch; return false; }
+            snapshot = new ProfileSnapshot { Profile = profile, Version = version };
+            error = SnapshotError.None;
+            return true;
         }
-        catch { return null; }
+        catch
+        {
+            error = SnapshotError.Invalid;
+            return false;
+        }
     }
 
     public static void Save(Profile profile)

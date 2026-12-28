@@ -12,7 +12,7 @@ public enum DiagEvent
 {
     Requested, PlanResolved, ChildStarted, AuthRequested, AuthDeliveryResult, TargetConfirmed,
     EvidenceObserved, TransportFault, PumpEnded, ChildExited, CleanupDone, Decision, RetryScheduled,
-    Cancelled, SessionEnded,
+    RetryCancelled, Cancelled, SessionEnded,
 }
 
 /// <summary>

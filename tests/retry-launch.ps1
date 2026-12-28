@@ -3,9 +3,8 @@
   docs/02 真实进程验证（临时 WTOP_HOME + 假档案 + 假子进程；不碰真实数据/账号/服务器）：
     R1  C05：wtop run fake -- <假子进程>（打印 Password: 后 exit 255）→ 只启动 1 次（计数文件 1 行）、返回原退出码 255；
         不自动重试（无 RetryScheduled）；OneShot 不代填（无 AuthRequested）。
-    R2  交互式首连失败（ssh -p 1 127.0.0.1 → 连接被拒）：受同一预算约束 —— WTOP_RECONNECT_MAX=2、抖动关 →
-        ChildStarted=3（初次 + 2 次重试）、RetryScheduled waitMs=2000/4000、Decision 原因 first-connect-retry×2 → limit-reached；
-        返回 255。
+    R2  交互式首连失败（ssh -p 1 127.0.0.1 → 连接被拒）：R1 收紧后没有可信证据 → 不自动重试；当前 ConPTY 清理未确认 →
+        Decision=manual/cleanup-unconfirmed（retriesLimit=2 说明预算配置已读取）、只启动 1 次、返回 255。（R2 复审会用隔离配置/测试宿主重做）
     R3  WTOP_RECONNECT=0（总停止开关）→ 交互式首连失败只启动 1 次（Decision auto-reconnect-off）。
   用法： .\tests\retry-launch.ps1   （需先 dotnet build .\wtop.csproj -c Release）
 #>
@@ -75,9 +74,9 @@ exit 255
     $rs2 = @($evR2 | Where-Object { $_.event -eq 'RetryScheduled' })
     Check ($rs2.Count -eq 0) 'R2 没有 RetryScheduled（cleanup-incomplete → 不自动重试）'
     $ds2 = @($evR2 | Where-Object { $_.event -eq 'Decision' })
-    Check ($ds2.Count -eq 1 -and $ds2[0].action -eq 'manual' -and $ds2[0].reason -eq 'cleanup-incomplete' -and $ds2[0].retriesLimit -eq 2) 'R2 Decision：manual / cleanup-incomplete（retriesLimit=2 说明预算配置已读取）' ("a=$($ds2[0].action) r=$($ds2[0].reason) lim=$($ds2[0].retriesLimit)")
+    Check ($ds2.Count -eq 1 -and $ds2[0].action -eq 'manual' -and $ds2[0].reason -eq 'cleanup-unconfirmed' -and $ds2[0].retriesLimit -eq 2) 'R2 Decision：manual / cleanup-incomplete（retriesLimit=2 说明预算配置已读取）' ("a=$($ds2[0].action) r=$($ds2[0].reason) lim=$($ds2[0].retriesLimit)")
     $end2 = @($evR2 | Where-Object { $_.event -eq 'SessionEnded' })
-    Check ($end2.Count -eq 1 -and $end2[0].reason -eq 'cleanup-incomplete') 'R2 SessionEnded reason=cleanup-incomplete' ("reason=" + $end2[0].reason)
+    Check ($end2.Count -eq 1 -and $end2[0].reason -eq 'cleanup-unconfirmed') 'R2 SessionEnded reason=cleanup-incomplete' ("reason=" + $end2[0].reason)
     Check ((@($evR2 | Where-Object { $_.event -eq 'TransportFault' } | ForEach-Object { $_.transport }) -contains 'refused')) 'R2 TransportFault 记为 refused（只记类别，不记原文）'
     Check ($outR2 -match '已停止 · 本地清理未确认完成' -and $outR2 -match '已用 0/2 次') 'R2 输出提示“已停止 · 本地清理未确认完成”并显示已用 0/2 次 + 手动重试方式' ($outR2 -split "`n" | Where-Object { $_ -match '\[wtop\]' } | Select-Object -Last 2 | Out-String).Trim()
 

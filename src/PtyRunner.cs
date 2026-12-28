@@ -58,6 +58,24 @@ internal sealed class PtyRunner : IDisposable
     /// <summary>本轮用户是否手动输入过（控制台读到字节并转给了子进程）。</summary>
     public bool UserInputSeen { get; private set; }
 
+    /// <summary>等待子进程结束失败（WaitForSingleObject 非 WAIT_OBJECT_0/WAIT_TIMEOUT）→ 本地错误；此时退出码不可信。</summary>
+    public bool WaitFailed { get; private set; }
+    /// <summary>输出通道读失败（不是正常 EOF）→ 通道错误（本地）；此时不能声称“读到结束”。</summary>
+    public bool OutputReadFailed { get; private set; }
+    /// <summary>输入通道读失败（不是正常 EOF）。</summary>
+    public bool InputReadFailed { get; private set; }
+    /// <summary>正在 Dispose（关闭伪控制台）—— 此时输出泵的读失败是正常收尾，不是通道错误。</summary>
+    private volatile bool _closing;
+    /// <summary>Dispose 抛过异常（由调用方在 catch 里 MarkDisposeFailed 标记；不吞掉当成功）。</summary>
+    public bool DisposeFailed { get; private set; }
+    public string? DisposeError { get; private set; }
+
+    public void MarkDisposeFailed(Exception ex)
+    {
+        DisposeFailed = true;
+        DisposeError = Diag.ErrorSummary(ex);
+    }
+
     public int Run(string commandLine, int pollMs = 200)
     {
         if (string.IsNullOrWhiteSpace(commandLine))
@@ -164,17 +182,21 @@ internal sealed class PtyRunner : IDisposable
             outThread.Start();
             inThread.Start();
 
-            while (Native.WaitForSingleObject(_hProcess, (uint)pollMs) == Native.WAIT_TIMEOUT)
+            uint waitResult;
+            while ((waitResult = Native.WaitForSingleObject(_hProcess, (uint)pollMs)) == Native.WAIT_TIMEOUT)
             {
                 SyncResize();
             }
+            // WAIT_OBJECT_0(0) 才是“子进程已退出”；WAIT_FAILED(0xFFFFFFFF) 或其它值 → 等待失败（本地错误，不按退出码处理）。
+            WaitFailed = waitResult != 0;
 
             // 子进程退了，给输出泵一点时间把最后的画面刷出去。
             OutputPumpJoined = outThread.Join(1500);
             InputPumpJoined = inThread.Join(500);
 
-            ExitCodeKnown = Native.GetExitCodeProcess(_hProcess, out var exitCode);
-            return (int)exitCode;
+            uint exitCodeOut = 0;
+            if (!WaitFailed) ExitCodeKnown = Native.GetExitCodeProcess(_hProcess, out exitCodeOut);
+            return ExitCodeKnown ? (int)exitCodeOut : 0;   // 退出码未知时调用方必须看 ExitCodeKnown，不能把 0 当正常退出
         }
         finally
         {
@@ -204,7 +226,18 @@ internal sealed class PtyRunner : IDisposable
         var buffer = new byte[8192];
         while (true)
         {
-            if (!Native.ReadFile(_hOutRead, buffer, buffer.Length, out int read, IntPtr.Zero) || read <= 0)
+            bool ok = Native.ReadFile(_hOutRead, buffer, buffer.Length, out int read, IntPtr.Zero);
+            if (!ok)
+            {
+                // 管道写端关闭时 ReadFile 会返回 FALSE + ERROR_BROKEN_PIPE(109)（或 ERROR_HANDLE_EOF=38）—— 这是正常 EOF；
+                // 其它错误才是“读失败 → 通道错误”。
+                if (_closing) return;   // 关闭伪控制台导致的读结束：正常收尾，不是通道错误
+                int err = Marshal.GetLastWin32Error();
+                if (err == 109 || err == 38) return;
+                OutputReadFailed = true;
+                return;
+            }
+            if (read <= 0)
                 return;
 
 
@@ -226,7 +259,9 @@ internal sealed class PtyRunner : IDisposable
         var buffer = new byte[4096];
         while (true)
         {
-            if (!Native.ReadFile(_consoleIn, buffer, buffer.Length, out int read, IntPtr.Zero) || read <= 0)
+            bool inOk = Native.ReadFile(_consoleIn, buffer, buffer.Length, out int read, IntPtr.Zero);
+            if (!inOk) { InputReadFailed = true; return; }
+            if (read <= 0)
             {
                 // 输入结束。故意不关闭 _hInWrite：
                 //   · 真实使用时 stdin 是控制台，永远不会 EOF，这条分支基本走不到；
@@ -366,6 +401,7 @@ internal sealed class PtyRunner : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _closing = true;
         if (ReferenceEquals(_active, this)) _active = null;
 
         if (_hPC != IntPtr.Zero)

@@ -96,5 +96,18 @@
   "stop.profile": "已停止 · 档案已变更或不可读，需要手动重试",
   "stop.cleanup": "已停止 · 本地清理未确认完成，不再自动重连",
   "stop.manual": "已停止 · 需要手动重试",
-  "stop.hint": "；已用 {0}/{1} 次。手动重试：重新运行 wtop ssh {2}"
+  "stop.hint": "；已用 {0}/{1} 次。手动重试：重新运行 wtop ssh {2}",
+  "error.profileReadFailed": "档案读取失败（{0}）：{1}",
+  "stop.cleanupFailed": "已停止 · 本地清理失败（本地问题，不是网络掉线）",
+  "stop.cleanupUnconfirmed": "已停止 · 本地清理未确认完成（本地问题，不是网络掉线）",
+  "stop.localError": "已停止 · 本地错误（{0}），本次连接未正常结束",
+  "stop.terminalOnly": "已停止 · 本次连接仅支持手动重试（只有终端文字证据，未确认最终目标）",
+  "stop.targetUnconfirmed": "已停止 · 本次连接仅支持手动重试（只确认了跳板，最终目标未确认）",
+  "stop.causeUnconfirmed": "已停止 · 本次连接仅支持手动重试（没有可信的传输中断证据）",
+  "stop.unknownCause": "已停止 · 本次连接仅支持手动重试（断开原因未确认）",
+  "stop.unknownDrop": "已停止 · 本次连接仅支持手动重试（之前成功过，但本轮没有可信证据）",
+  "stop.authUnknown": "已停止 · 认证结果未确认，本次连接仅支持手动重试",
+  "stop.rolling": "已停止 · 已达滚动上限（{2} 分钟内已用 {0}/{1} 次额外启动）",
+  "stop.auth": "认证未通过，请检查当前登录步骤。",
+  "stop.retryHint": "；手动重试：重新运行 wtop ssh {0}"
 }

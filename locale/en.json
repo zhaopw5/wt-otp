@@ -96,5 +96,18 @@
   "stop.profile": "Stopped · profile changed or unreadable; retry manually",
   "stop.cleanup": "Stopped · local cleanup not confirmed; not reconnecting",
   "stop.manual": "Stopped · manual retry required",
-  "stop.hint": ". Used {0}/{1}. Manual retry: run wtop ssh {2}"
+  "stop.hint": ". Used {0}/{1}. Manual retry: run wtop ssh {2}",
+  "error.profileReadFailed": "Failed to read profile ({0}): {1}",
+  "stop.cleanupFailed": "Stopped · local cleanup failed (a local problem, not a network drop)",
+  "stop.cleanupUnconfirmed": "Stopped · local cleanup could not be confirmed (a local problem, not a network drop)",
+  "stop.localError": "Stopped · local error ({0}); this connection did not end normally",
+  "stop.terminalOnly": "Stopped · manual retry only (only terminal text evidence; final target not confirmed)",
+  "stop.targetUnconfirmed": "Stopped · manual retry only (only the jump host was confirmed; final target not confirmed)",
+  "stop.causeUnconfirmed": "Stopped · manual retry only (no trusted transport-fault evidence)",
+  "stop.unknownCause": "Stopped · manual retry only (disconnect cause unconfirmed)",
+  "stop.unknownDrop": "Stopped · manual retry only (succeeded before, but no trusted evidence this round)",
+  "stop.authUnknown": "Stopped · authentication outcome unknown; manual retry only",
+  "stop.rolling": "Stopped · rolling limit reached ({0}/{1} extra starts used within {2} minutes)",
+  "stop.auth": "Authentication failed. Please check the current login step.",
+  "stop.retryHint": "; manual retry: run wtop ssh {0}"
 }

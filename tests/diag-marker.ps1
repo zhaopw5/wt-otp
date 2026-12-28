@@ -60,7 +60,6 @@ $out = [Console]::Out
 function Raw($s) { $out.Write($s); $out.Flush() }
 Log 'start'
 Raw "Password: "
-$pw = [Console]::In.ReadLine(); Log ("got-password=" + ($pw -eq 'pw-diag-drop'))
 Raw "`r`nLast login: Fri Dec 19 13:00:00 2026 from 1.2.3.4`r`n[user@host ~]$ "
 Start-Sleep -Milliseconds 400
 Log 'exit-255'
@@ -128,16 +127,16 @@ Check (-not $allText.Contains('pwsh -NoProfile')) 'A 日志里没有原始命令
 Write-Host ("   [A] logs 文件: " + (($all | ForEach-Object { $_.Name }) -join ', '))
 
 # ================= B. 断开 → 重试 → 上限 的时间线 =================
-Write-Host '[B] 时间线（02 之后）：一次打开 → exit 255 → Decision=manual/cleanup-incomplete → SessionEnded（保守：不自动重试）' -ForegroundColor Cyan
+Write-Host '[B] 时间线（R1 后）：一次打开 → exit 255 → Decision=stop/one-shot-mode → SessionEnded（wtop run 是 OneShot：不自动重试）' -ForegroundColor Cyan
 $homeB = New-Home 'home-b'
 Add-FakeProfile $homeB 'fake' 'pw-diag-drop'
-$oldHome = $env:WTOP_HOME; $oldDiag = $env:WTOP_DIAG; $oldMax = $env:WTOP_RECONNECT_MAX; $oldNode = $env:WTOP_NODE_OPTIMIZE; $oldR = $env:WTOP_RECONNECT
-$env:WTOP_HOME = $homeB; $env:WTOP_DIAG = '1'; $env:WTOP_RECONNECT_MAX = '1'; $env:WTOP_NODE_OPTIMIZE = '0'; $env:WTOP_RECONNECT = '1'
+$oldHome = $env:WTOP_HOME; $oldDiag = $env:WTOP_DIAG; $oldMax = $env:WTOP_RECONNECT_MAX; $oldNode = $env:WTOP_NODE_OPTIMIZE; $oldR = $env:WTOP_RECONNECT; $oldForce = $env:WTOP_TEST_FORCE_INTERACTIVE
+$env:WTOP_HOME = $homeB; $env:WTOP_DIAG = '1'; $env:WTOP_RECONNECT_MAX = '1'; $env:WTOP_NODE_OPTIMIZE = '0'; $env:WTOP_RECONNECT = '1'; $env:WTOP_TEST_FORCE_INTERACTIVE = '0'
 try {
     $outB = & $wtop --session-id s-diag0002 run fake -- pwsh -NoProfile -File $peerB 2>&1 | Out-String
     $codeB = $LASTEXITCODE
 } finally {
-    $env:WTOP_HOME = $oldHome; $env:WTOP_DIAG = $oldDiag; $env:WTOP_RECONNECT_MAX = $oldMax; $env:WTOP_NODE_OPTIMIZE = $oldNode; $env:WTOP_RECONNECT = $oldR
+    $env:WTOP_HOME = $oldHome; $env:WTOP_DIAG = $oldDiag; $env:WTOP_RECONNECT_MAX = $oldMax; $env:WTOP_NODE_OPTIMIZE = $oldNode; $env:WTOP_RECONNECT = $oldR; $env:WTOP_TEST_FORCE_INTERACTIVE = $oldForce
 }
 Check ($codeB -eq 255) 'B 最终返回原退出码 255' "code=$codeB"
 $diagB = Join-Path $homeB 'logs\diag\s-diag0002.jsonl'
@@ -149,9 +148,9 @@ $seq = @($evB | Where-Object { $_.attempt -eq 1 -and $_.event -in 'ChildExited',
 $exp = 'ChildExited>PumpEnded>CleanupDone>Decision>SessionEnded'
 Check (($seq -join '>') -eq $exp) "B attempt 1 事实顺序：$exp" ($seq -join '>')
 $d1 = @($evB | Where-Object { $_.attempt -eq 1 -and $_.event -eq 'Decision' })[0]
-Check ($d1.action -eq 'manual' -and $d1.reason -eq 'cleanup-incomplete') 'B attempt1：Decision=manual / reason=cleanup-incomplete（ConPTY 清理未确认 → 保守转人工、不自动重试；05 修生命周期后才走预算）' ("$($d1.action)/$($d1.reason)")
-Check (@($evB | Where-Object { $_.event -eq 'RetryScheduled' }).Count -eq 0) 'B 没有 RetryScheduled（cleanup-incomplete → 不自动重试）'
-Check (@($evB | Where-Object { $_.event -eq 'SessionEnded' }).Count -eq 1 -and @($evB | Where-Object { $_.event -eq 'SessionEnded' })[0].reason -eq 'cleanup-incomplete') 'B SessionEnded 一条（reason=cleanup-incomplete）'
+Check ($d1.action -eq 'stop' -and $d1.reason -eq 'one-shot-mode') 'B attempt1：Decision=stop / reason=one-shot-mode（wtop run 是 OneShot：只跑一次、不自动重试）' ("$($d1.action)/$($d1.reason)")
+Check (@($evB | Where-Object { $_.event -eq 'RetryScheduled' }).Count -eq 0) 'B 没有 RetryScheduled（OneShot 不重试）'
+Check (@($evB | Where-Object { $_.event -eq 'SessionEnded' }).Count -eq 1 -and @($evB | Where-Object { $_.event -eq 'SessionEnded' })[0].reason -eq 'one-shot-mode') 'B SessionEnded 一条（reason=one-shot-mode）'
 $childStarted = @($evB | Where-Object { $_.event -eq 'ChildStarted' }).Count
 Check ($childStarted -eq 1) 'B ChildStarted 恰一次（只启动 1 个进程）' "n=$childStarted"
 $peerDrop = Get-Content -LiteralPath (Join-Path $sandbox 'peer-drop.txt') -Raw -ErrorAction SilentlyContinue
