@@ -153,7 +153,7 @@ internal sealed class NodePicker
         }
         catch (Exception ex)
         {
-            Log.Warn("wtop", $"node-pick: DNS 解析 {TargetHostName} 失败: {ex.Message}");
+            Log.Warn("wtop", $"node-pick: DNS resolve failed: {Diag.ErrorSummary(ex)}");
             ips = new List<string>();
         }
         if (ips.Count == 0)
@@ -260,7 +260,7 @@ internal sealed class NodePicker
         }
         catch (Exception ex)
         {
-            Log.Warn("wtop", "node-pick: write config failed: " + ex.Message);
+            Log.Warn("wtop", "node-pick: write config failed: " + Diag.ErrorSummary(ex));
             return false;
         }
     }

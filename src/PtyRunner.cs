@@ -50,6 +50,15 @@ internal sealed class PtyRunner : IDisposable
     /// <summary>子进程创建成功后回调（在启动输出/输入泵之前）。</summary>
     public Action? OnChildStarted { get; set; }
 
+    /// <summary>R3 检测点回调：等待子进程结束的结果出来之后立即调用（waitOk, exitKnown, exitCode）。</summary>
+    public Action<bool, bool, int>? OnChildExitedObserved { get; set; }
+    /// <summary>R3 检测点回调：输出通道实际结束（eof | read-failed | closed）——在泵线程返回时调用。</summary>
+    public Action<string>? OnOutputEnded { get; set; }
+    /// <summary>R3 检测点回调：输入通道实际结束（eof | read-failed）。</summary>
+    public Action<string>? OnInputEnded { get; set; }
+    /// <summary>R3 检测点回调：两个泵 Join 的结果（joined=时限内确认结束；false=超时/未确认）。</summary>
+    public Action<bool, bool>? OnPumpJoined { get; set; }
+
     /// <summary>本轮结束时的事实（诊断用）：两个泵是否在等待时限内结束、是否取到了退出码。</summary>
     public bool OutputPumpJoined { get; private set; }
     public bool InputPumpJoined { get; private set; }
@@ -189,13 +198,16 @@ internal sealed class PtyRunner : IDisposable
             }
             // WAIT_OBJECT_0(0) 才是“子进程已退出”；WAIT_FAILED(0xFFFFFFFF) 或其它值 → 等待失败（本地错误，不按退出码处理）。
             WaitFailed = waitResult != 0;
+            uint exitCodeOut = 0;
+            if (!WaitFailed) ExitCodeKnown = Native.GetExitCodeProcess(_hProcess, out exitCodeOut);
+            // R3：在检测点立即回调（由调用方按会话单调时钟记下时间）；退出码只在等待结果和查询都成功后读。
+            try { OnChildExitedObserved?.Invoke(!WaitFailed, ExitCodeKnown, ExitCodeKnown ? (int)exitCodeOut : 0); } catch { }
 
             // 子进程退了，给输出泵一点时间把最后的画面刷出去。
             OutputPumpJoined = outThread.Join(1500);
             InputPumpJoined = inThread.Join(500);
+            try { OnPumpJoined?.Invoke(OutputPumpJoined, InputPumpJoined); } catch { }
 
-            uint exitCodeOut = 0;
-            if (!WaitFailed) ExitCodeKnown = Native.GetExitCodeProcess(_hProcess, out exitCodeOut);
             return ExitCodeKnown ? (int)exitCodeOut : 0;   // 退出码未知时调用方必须看 ExitCodeKnown，不能把 0 当正常退出
         }
         finally
@@ -211,14 +223,48 @@ internal sealed class PtyRunner : IDisposable
         }
     }
 
-    /// <summary>往子进程 stdin 写数据（自动填验证码就走这里）。</summary>
-    public void WriteInput(byte[] data)
+    /// <summary>
+    /// 往子进程 stdin 写数据（自动填验证码就走这里）。R3：返回明确结果 —— 只有 WriteFile 成功且
+    /// 实际写入字节数完整才是 Complete；短写/失败/未知都如实返回，由调用方记录，不能记成 delivered。
+    /// </summary>
+    public WriteResult WriteInput(byte[] data)
     {
         lock (_inputLock)
         {
-            if (_hInWrite == IntPtr.Zero || data.Length == 0) return;
-            bool ok = Native.WriteFile(_hInWrite, data, data.Length, out int written, IntPtr.Zero);
+            if (_hInWrite == IntPtr.Zero || data.Length == 0) return WriteResult.NotStarted;
+            try
+            {
+                bool ok = Native.WriteFile(_hInWrite, data, data.Length, out int written, IntPtr.Zero);
+                if (ok)
+                {
+                    if (written == data.Length) return WriteResult.Complete(written);
+                    if (written > 0) return WriteResult.Short(written);
+                    return WriteResult.UnknownW("win32", 0);   // 成功但 0 字节：无法确认，记未知
+                }
+                int err = Marshal.GetLastWin32Error();
+                if (err == 0) return WriteResult.UnknownW("win32", 0);
+                return WriteResult.FailedW("win32", err);
+            }
+            catch (Exception ex)
+            {
+                return WriteResult.UnknownW(Diag.ErrorCategoryOf(ex), Diag.ErrorCodeOf(ex));
+            }
         }
+    }
+
+    private int _outEndSignaled;
+    private int _inEndSignaled;
+
+    private void SignalOutputEnded(string status)
+    {
+        if (Interlocked.Exchange(ref _outEndSignaled, 1) != 0) return;
+        try { OnOutputEnded?.Invoke(status); } catch { }
+    }
+
+    private void SignalInputEnded(string status)
+    {
+        if (Interlocked.Exchange(ref _inEndSignaled, 1) != 0) return;
+        try { OnInputEnded?.Invoke(status); } catch { }
     }
 
     private void OutputPump()
@@ -231,14 +277,18 @@ internal sealed class PtyRunner : IDisposable
             {
                 // 管道写端关闭时 ReadFile 会返回 FALSE + ERROR_BROKEN_PIPE(109)（或 ERROR_HANDLE_EOF=38）—— 这是正常 EOF；
                 // 其它错误才是“读失败 → 通道错误”。
-                if (_closing) return;   // 关闭伪控制台导致的读结束：正常收尾，不是通道错误
+                if (_closing) { SignalOutputEnded("closed"); return; }   // 关闭伪控制台导致的读结束：正常收尾，不是通道错误
                 int err = Marshal.GetLastWin32Error();
-                if (err == 109 || err == 38) return;
+                if (err == 109 || err == 38) { SignalOutputEnded("eof"); return; }
                 OutputReadFailed = true;
+                SignalOutputEnded("read-failed");
                 return;
             }
             if (read <= 0)
+            {
+                SignalOutputEnded("eof");
                 return;
+            }
 
 
             try
@@ -260,7 +310,7 @@ internal sealed class PtyRunner : IDisposable
         while (true)
         {
             bool inOk = Native.ReadFile(_consoleIn, buffer, buffer.Length, out int read, IntPtr.Zero);
-            if (!inOk) { InputReadFailed = true; return; }
+            if (!inOk) { InputReadFailed = true; SignalInputEnded("read-failed"); return; }
             if (read <= 0)
             {
                 // 输入结束。故意不关闭 _hInWrite：
@@ -268,6 +318,7 @@ internal sealed class PtyRunner : IDisposable
                 //   · 但 stdin 被重定向（脚本、管道）时会立刻 EOF，如果这里关掉句柄，
                 //     验证码注入就会和关闭动作抢跑，导致码写不进去。
                 // 子进程该退出时自然退出，由主线程回收。
+                SignalInputEnded("eof");
                 return;
             }
 
@@ -283,9 +334,10 @@ internal sealed class PtyRunner : IDisposable
                     {
                         active.WriteInput(buffer.AsSpan(0, read).ToArray());
                     }
+                    SignalInputEnded("eof");
                     return;
                 }
-                Native.WriteFile(_hInWrite, buffer, read, out _, IntPtr.Zero);
+                _ = Native.WriteFile(_hInWrite, buffer, read, out _, IntPtr.Zero);
                 UserInputSeen = true;
             }
         }

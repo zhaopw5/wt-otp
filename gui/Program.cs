@@ -36,18 +36,44 @@ internal static class Program
             if (args[i] is "--edit" or "-e" && i + 1 < args.Length) editName = args[i + 1];
         }
 
-        Application.Run(new MainForm(openNew, connectName, editName));
+        // R3 测试缝：GUI 启动后由 UI 线程抛出一个受控异常（值应为虚构标记），用于验证 LogCrash 不记录异常原文。
+        // 只在标记测试里设置；不改变任何连接行为/能力。
+        var throwMarker = Environment.GetEnvironmentVariable("WTOP_TEST_GUI_THROW");
+        System.Windows.Forms.Timer? throwTimer = null;
+        if (!string.IsNullOrEmpty(throwMarker))
+        {
+            throwTimer = new System.Windows.Forms.Timer { Interval = 300 };
+            throwTimer.Tick += (_, _) =>
+            {
+                throwTimer!.Stop();
+                throwTimer.Dispose();
+                throw new InvalidOperationException(throwMarker!);
+            };
+            throwTimer.Start();
+        }
+
+        try
+        {
+            Application.Run(new MainForm(openNew, connectName, editName));
+        }
+        finally
+        {
+            // R3：日志后台写盘 → 退出前有界 Flush（慢盘最多等到超时）。
+            try { Wtop.Log.Flush(1500); } catch { }
+        }
         return 0;
     }
 
+    /// <summary>R3：崩溃只记有限错误类别 + 安全错误码（不写 ex.Message / ToString / 堆栈 / 路径 / 环境）。</summary>
     private static void LogCrash(Exception? ex)
     {
-        var text = ex?.ToString() ?? "null";
-        try { Wtop.Log.Error("gui", "unhandled exception: " + text); } catch { }
+        var summary = ex is null ? "unknown errorCode=0" : Wtop.Diag.ErrorSummary(ex);
+        try { Wtop.Log.Error("gui", "unhandled exception: " + summary); } catch { }
+        try { Wtop.Log.Flush(800); } catch { }
         try
         {
             File.AppendAllText(Path.Combine(Path.GetTempPath(), "wt-otp-gui-error.log"),
-                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {text}\n\n");
+                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] unhandled exception: {summary}\n");
         }
         catch
         {

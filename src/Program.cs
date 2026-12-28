@@ -31,6 +31,11 @@ public static class Program
             }
             return 1;
         }
+        finally
+        {
+            // R3：日志改为后台写盘 → 进程退出前做一次有界 Flush（慢盘最多等到超时，不无限等）。
+            try { Log.Flush(1500); } catch { }
+        }
     }
 
     /// <summary>
@@ -310,6 +315,8 @@ public static class Program
     private static int RunProxied(ProfileStore.ProfileSnapshot snapshot, string commandLine, CommandDecision decision)
     {
         var sessionId = _sessionIdOverride ?? Diag.NewSessionId();
+        using var sessionScope = Diag.TrackSession(sessionId);   // R3：活动会话登记 + 退出时有界 Flush
+        bool fromCaller = _sessionIdOverride is not null;
         var profile = snapshot.Profile;
         var version = snapshot.Version;
         var kind = decision.Kind;
@@ -336,7 +343,7 @@ public static class Program
 
         Diag.Event(sessionId, 0, DiagEvent.Requested, new DiagFields
         {
-            Target = profile.Name, Source = "user",
+            Target = profile.Name, Source = "cli", Phase = fromCaller ? "received" : "initiated",
             CommandKind = interactive ? "interactive" : "oneshot", Mode = "conpty", Route = decision.Route, Trusted = false,
         });
         Diag.Event(sessionId, 0, DiagEvent.PlanResolved, new DiagFields
@@ -360,6 +367,11 @@ public static class Program
             var sshCarry = "";
             var seenSshFaults = new HashSet<string>();
             string? lastFault = null;
+            // R3：这一轮 attempt 的观测顺序与终态事件唯一所有者（检测点取时间；Decision/SessionEnded 最多一条）。
+            var owner = new SessionOwner(profile.Name, () => Diag.ElapsedMs(sessionId),
+                (ev, f, atMs) => Diag.Event(sessionId, attempt, ev, f, atMs));
+            long? childExitTick = null;
+            bool evidenceEmitted = false;
 
             Log.Info("wtop", $"profile={profile.Name} attempt #{attempt} starting");
 
@@ -372,11 +384,16 @@ public static class Program
                     budget.CommitLaunch(pendingReservation, Environment.TickCount64);
                     pendingReservation = null;
                 }
-                Diag.Event(sessionId, attempt, DiagEvent.ChildStarted, new DiagFields
-                {
-                    Target = profile.Name, Source = "process",
-                });
+                owner.ChildStarted();
             };
+            runner.OnChildExitedObserved = (waitOk, exitKnownFlag, code) =>
+            {
+                childExitTick = Environment.TickCount64;   // RetryFacts 的单调毫秒（与 TickCount64 同源）
+                owner.ChildExitObserved(waitOk, exitKnownFlag, code);
+            };
+            runner.OnOutputEnded = status => owner.OutputEnded(status);
+            runner.OnInputEnded = status => owner.InputEnded(status);
+            runner.OnPumpJoined = (o, i) => owner.PumpJoined(o, i);
             var flow = new LoginFlow(profile)
             {
                 OnNotice = msg => Log.Info("wtop", msg),
@@ -419,6 +436,15 @@ public static class Program
                     }
                 }
                 injector?.Feed(new ReadOnlySpan<byte>(buffer, 0, count));
+                // 进入会话的证据在真正看到时（tail 输出也算）记；只作终端线索，trusted=false。
+                if (!evidenceEmitted && flow.SessionEntered)
+                {
+                    evidenceEmitted = true;
+                    Diag.Event(sessionId, attempt, DiagEvent.EvidenceObserved, new DiagFields
+                    {
+                        Source = "terminal", Trusted = false, Reason = "session-entered",
+                    });
+                }
             };
 
             System.Threading.Timer? tickTimer = null;
@@ -433,23 +459,11 @@ public static class Program
             int exitCode = 0;
             bool exitKnown = false;
             string? localError = null;
+            CleanupState cleanup = CleanupState.Unknown;
             try
             {
                 exitCode = runner.Run(baseCommand);
                 exitKnown = runner.ExitCodeKnown;
-                injector?.Cancel(); // 连接结束：取消还没写出去的任务
-
-                Diag.Event(sessionId, attempt, DiagEvent.ChildExited, new DiagFields
-                {
-                    ExitCode = exitKnown ? exitCode : (int?)null,
-                    ErrorCategory = exitKnown ? null : "exitcode-unknown",
-                    Source = "process",
-                });
-                Diag.Event(sessionId, attempt, DiagEvent.PumpEnded, new DiagFields
-                {
-                    Pump = (runner.OutputPumpJoined && runner.InputPumpJoined) ? "drained" : "timeout",
-                    Source = "process",
-                });
             }
             catch (Exception ex)
             {
@@ -458,6 +472,8 @@ public static class Program
             }
             finally
             {
+                // R3：正常/异常/取消统一走这里 —— 先封住新写入与定时回调，再回收；回收结果显式记录。
+                try { injector?.Cancel(); } catch { }
                 try { tickTimer?.Dispose(); } catch { }
                 try { runner.Dispose(); } catch (Exception ex) { runner.MarkDisposeFailed(ex); }
                 if (pendingReservation is not null)
@@ -465,35 +481,25 @@ public static class Program
                     budget.AbortReservation(pendingReservation);
                     pendingReservation = null;
                 }
-                Diag.Event(sessionId, attempt, DiagEvent.CleanupDone, new DiagFields
-                {
-                    Action = runner.DisposeFailed ? "failed" : "dispose",
-                    Pump = (runner.OutputPumpJoined && runner.InputPumpJoined) ? "drained" : "timeout",
-                    Source = "process",
-                    ErrorCategory = runner.DisposeFailed ? "dispose-failed" : null,
-                });
+                cleanup = CleanupState.Clean;
+                if (localError is not null || runner.DisposeFailed) cleanup = CleanupState.Failed;
+                // 输入通道读失败（如 stdin 不是控制台）表示该泵已结束，不算“未确认退出”；输出通道读失败才是通道错误。
+                else if (runner.WaitFailed || runner.OutputReadFailed || !runner.OutputPumpJoined || !runner.InputPumpJoined) cleanup = CleanupState.Unknown;
+                owner.CleanupDone(cleanup, runner.DisposeFailed);
+                owner.Seal();   // 此后不再接受观测回调
             }
 
             // ---- 汇总本轮事实（R1：来源可信度分开；没有可信来源就一律 Unknown）----
-            var cleanup = CleanupState.Clean;
-            if (localError is not null) cleanup = CleanupState.Failed;
-            else if (runner.DisposeFailed) cleanup = CleanupState.Failed;
-            // 输入通道读失败（如 stdin 不是控制台）表示该泵已结束，不算“未确认退出”；输出通道读失败才是通道错误。
-            else if (runner.WaitFailed || runner.OutputReadFailed
-                     || !runner.OutputPumpJoined || !runner.InputPumpJoined) cleanup = CleanupState.Unknown;
-
             bool channelFault = runner.OutputReadFailed;
             bool profileChanged = true;
             if (ProfileStore.TryReadSnapshot(profile.Name, out var nowSnap, out _) && nowSnap is not null)
                 profileChanged = nowSnap.Version != version;
 
-            if (flow.SessionEntered)
+            if (flow.SessionEntered && !evidenceEmitted)
             {
+                evidenceEmitted = true;
                 // 终端文本只是观察线索（trusted=false）：不能证明最终目标确认、不能授权重试/稳定时长。
-                Diag.Event(sessionId, attempt, DiagEvent.EvidenceObserved, new DiagFields
-                {
-                    Source = "terminal", Trusted = false, Reason = "session-entered",
-                });
+                Diag.Event(sessionId, attempt, DiagEvent.EvidenceObserved, new DiagFields { Source = "terminal", Trusted = false, Reason = "session-entered" });
             }
             var lifetimeMs = Environment.TickCount64 - attemptStartMs;
             Log.Info("wtop", $"child exited code={exitCode} exitKnown={exitKnown} sessionEntered={flow.SessionEntered} authRejected={flow.AuthRejected} session={(int)(lifetimeMs / 60000)}m{(int)(lifetimeMs % 60000 / 1000)}s lastOutput={(int)(DateTime.Now - lastOutputAt).TotalSeconds}s ago cleanup={cleanup}");
@@ -509,7 +515,7 @@ public static class Program
                 // 没有可信适配器：终端文本最多 TerminalOnly；可信目标确认/可信传输故障在 05–07 之前永远是 Unknown/None。
                 Target = flow.SessionEntered ? TargetEvidence.TerminalOnly : TargetEvidence.Unknown,
                 TargetConfirmedAtMs = null,
-                DisconnectAtMs = exitKnown ? Environment.TickCount64 : null,
+                DisconnectAtMs = exitKnown ? childExitTick : null,
                 TransportFault = lastFault,
                 FaultTrust = lastFault is not null ? FaultTrust.TerminalOnly : FaultTrust.None,
                 AuthRejected = flow.AuthRejected,
@@ -522,16 +528,7 @@ public static class Program
                 Cancelled = false,
             };
             var outcome = budget.Decide(facts);
-
-            Diag.Event(sessionId, attempt, DiagEvent.Decision, new DiagFields
-            {
-                Action = outcome.Action switch { RetryAction.Retry => "retry", RetryAction.Manual => "manual", _ => "stop" },
-                Reason = outcome.Reason,
-                RetriesUsed = outcome.RetriesUsed,
-                RetriesLimit = outcome.RetriesLimit,
-                Target = profile.Name,
-                Source = "process",
-            });
+            owner.Decide(outcome);   // 唯一最终决策（每 attempt 最多一条）
 
             if (outcome.Action != RetryAction.Retry)
             {
@@ -549,10 +546,7 @@ public static class Program
                 {
                     Log.Info("wtop", $"exit: stop ({outcome.Reason}) code={exitCode}");
                 }
-                Diag.Event(sessionId, attempt, DiagEvent.SessionEnded, new DiagFields
-                {
-                    Action = "stop", Reason = outcome.Reason, ExitCode = exitKnown ? exitCode : (int?)null, Source = "process",
-                });
+                owner.Ended(outcome.Reason, exitKnown, exitCode, "stop", "process");
                 Diag.Flush();
                 return exitKnown ? exitCode : 1;   // 退出码未知 → 本地错误码 1，不按 0/255 处理
             }
@@ -566,10 +560,7 @@ public static class Program
                     RollingUsed: budget.RollingUsed(Environment.TickCount64), RollingMax: policy.RollingMaxExtra,
                     RollingWindowSec: (int)(policy.RollingWindowMs / 1000));
                 Log.Warn("wtop", $"exit: cannot reserve retry ({denyReason})");
-                Diag.Event(sessionId, attempt, DiagEvent.SessionEnded, new DiagFields
-                {
-                    Action = "stop", Reason = denied.Reason, ExitCode = exitCode, Source = "process",
-                });
+                owner.Ended(denied.Reason, exitKnown, exitCode, "stop", "process");
                 Console.Write("\r\n[wtop] " + StopManualMessage(denied, profile.Name) + "\r\n");
                 Diag.Flush();
                 return exitCode;
@@ -602,9 +593,9 @@ public static class Program
                 budget.Cancel();                       // 取消优先：之后 TryConsume 必失败
                 budget.AbortReservation(res);
                 Log.Warn("wtop", "cancelled during retry wait -> stop");
-                Diag.Event(sessionId, attempt, DiagEvent.Cancelled, new DiagFields { Action = "cancel", Reason = "user-cancelled", Source = "user" });
-                Diag.Event(sessionId, attempt, DiagEvent.RetryCancelled, new DiagFields { Action = "cancel", Reason = "user-cancelled", RequestId = "res-" + res.Id, Source = "user" });
-                Diag.Event(sessionId, attempt, DiagEvent.SessionEnded, new DiagFields { Action = "stop", Reason = "user-cancelled", Source = "user" });
+                owner.Cancelled("user-cancelled", "user");
+                owner.RetryCancelled("user-cancelled", "res-" + res.Id, "user");
+                owner.Ended("user-cancelled", false, 0, "stop", "user");
                 Console.Write("\r\n[wtop] 已取消自动重连。\r\n");
                 Diag.Flush();
                 return 130;
@@ -617,8 +608,8 @@ public static class Program
                 budget.AbortReservation(res);
                 var changed = new RetryOutcome(RetryAction.Manual, "profile-changed", RetriesUsed: budget.ExtraLaunched, RetriesLimit: policy.MaxExtra);
                 Log.Warn("wtop", "exit: profile changed/unreadable while waiting -> manual retry");
-                Diag.Event(sessionId, attempt, DiagEvent.RetryCancelled, new DiagFields { Action = "cancel", Reason = "profile-changed", RequestId = "res-" + res.Id, Source = "process" });
-                Diag.Event(sessionId, attempt, DiagEvent.SessionEnded, new DiagFields { Action = "stop", Reason = "profile-changed", ExitCode = exitCode, Source = "process" });
+                owner.RetryCancelled("profile-changed", "res-" + res.Id, "process");
+                owner.Ended("profile-changed", exitKnown, exitCode, "stop", "process");
                 Console.Write("\r\n[wtop] " + StopManualMessage(changed, profile.Name) + "\r\n");
                 Diag.Flush();
                 return exitCode;
@@ -629,8 +620,8 @@ public static class Program
             {
                 budget.AbortReservation(res);
                 Log.Warn("wtop", "exit: retry reservation no longer valid -> stop");
-                Diag.Event(sessionId, attempt, DiagEvent.RetryCancelled, new DiagFields { Action = "cancel", Reason = "reservation-invalid", RequestId = "res-" + res.Id, Source = "process" });
-                Diag.Event(sessionId, attempt, DiagEvent.SessionEnded, new DiagFields { Action = "stop", Reason = "user-cancelled", Source = "user" });
+                owner.RetryCancelled("reservation-invalid", "res-" + res.Id, "process");
+                owner.Ended("user-cancelled", false, 0, "stop", "user");
                 Diag.Flush();
                 return 130;
             }

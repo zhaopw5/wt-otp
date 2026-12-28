@@ -3,18 +3,22 @@ using System.Text;
 namespace Wtop;
 
 /// <summary>
-/// 把 LoginFlow 产出的动作接到「发送闸门 + 真实写入」（从 Program 里抽出来，便于 SelfTest 做“发送集成测试”）：
+/// 把 LoginFlow 产出的动作接到「发送闸门 + 真实写入」（便于 SelfTest 做“发送集成测试”）：
 ///   · SendPassword / SendOtp → 后台任务里用 InjectionGate.TryWrite（锁内复查状态）写 runner.WriteInput；
 ///     OTP 的 _makeOtp 可等待下一个时间窗，且接受取消（状态机一停就取消 → 不写）。
 ///   · Stop → 取消还没写出去的任务 + 记日志（区分：会话进入 / 认证被拒（含“超时后才观察到拒绝”）/ 超时 / 歧义）。
-/// 诊断（docs/01）：AuthRequested / AuthDeliveryResult 走 Diag（白名单字段，不写种子/密码/验证码原文、不写提示正文）。
-/// 人读日志（info/warn/error 回调）只留固定文案与关键词，不再打印种子（哪怕脱敏后的首尾 4 位）。
+/// R3 写入结果：AuthRequested{phase=queued} 在排队时记；真正写入后按 WriteResult 记唯一终态
+///   AuthDeliveryResult{action=written|short-write|write-failed|cancelled|skipped|unknown}；
+///   只有 Complete 记 written（仅表示本地完整写入，不代表远端收到/认证通过/进入目标）。
+///   短写/失败/未知后关闭后续自动写入（_gate.Cancel），不对同一内容重发；排队后取消不留下成功记录。
+///   生产对象不再保存任何写入字节；测试替身只记录调用次数与是否符合预期。
+/// 诊断（docs/01）走 Diag 白名单字段，不写种子/密码/验证码原文、不写提示正文。
 /// </summary>
 internal sealed class AutoFillInjector
 {
     private readonly LoginFlow _flow;
     private readonly InjectionGate _gate = new();
-    private readonly Action<byte[]> _write;
+    private readonly Func<byte[], WriteResult> _write;
     private readonly string _password;
     private readonly Func<CancellationToken, string> _makeOtp;
     private readonly Action<string> _info;
@@ -26,11 +30,8 @@ internal sealed class AutoFillInjector
     private readonly List<Task> _tasks = new();
     private int _requestSeq;
 
-    /// <summary>实际写出的原始字节（按写入顺序）。供测试假接收器断言；生产日志不再打印它。</summary>
-    public List<byte[]> Writes { get; } = new();
-
     public AutoFillInjector(LoginFlow flow, string? password, Func<CancellationToken, string> makeOtp,
-        Action<byte[]> write,
+        Func<byte[], WriteResult> write,
         Action<string>? info = null, Action<string>? warn = null, Action<string>? error = null,
         string? sessionId = null, int attempt = 0)
     {
@@ -59,7 +60,8 @@ internal sealed class AutoFillInjector
 
     private string NextRequestId() => "r" + (++_requestSeq);
 
-    private void AuthEvent(DiagEvent ev, string auth, string requestId, string? action = null, Exception? ex = null)
+    private void AuthEvent(DiagEvent ev, string auth, string requestId, string? action = null, string? phase = null,
+        string? category = null, int? code = null)
     {
         Diag.Event(_sessionId, _attempt, ev, new DiagFields
         {
@@ -68,10 +70,52 @@ internal sealed class AutoFillInjector
             RequestId = requestId,
             HopId = "unknown",
             Action = action,
+            Phase = phase,
             Source = "auth-request",
-            ErrorCategory = ex is null ? null : Diag.ErrorCategoryOf(ex),
-            ErrorCode = ex is null ? null : Diag.ErrorCodeOf(ex),
+            ErrorCategory = category,
+            ErrorCode = code,
         });
+    }
+
+    private static string ActionOf(WriteStatus s) => s switch
+    {
+        WriteStatus.Complete => "written",
+        WriteStatus.ShortWrite => "short-write",
+        WriteStatus.Failed => "write-failed",
+        WriteStatus.Cancelled => "cancelled",
+        WriteStatus.NotStarted => "skipped",
+        _ => "unknown",
+    };
+
+    /// <summary>每个请求唯一终态：按写结果记一条 AuthDeliveryResult；非完整写入时关闭后续自动写入。</summary>
+    private void RecordDelivery(string auth, string requestId, WriteResult r)
+    {
+        var action = ActionOf(r.Status);
+        AuthEvent(DiagEvent.AuthDeliveryResult, auth, requestId, action: action, phase: "result", category: r.ErrorCategory, code: r.ErrorCode);
+        switch (r.Status)
+        {
+            case WriteStatus.Complete:
+                _info($"{auth} write complete (local only)");
+                break;
+            case WriteStatus.ShortWrite:
+                _warn($"{auth} write short -> auto-fill disabled for this attempt");
+                _gate.Cancel();
+                break;
+            case WriteStatus.Failed:
+                _error($"{auth} write failed ({r.ErrorCategory} errorCode={r.ErrorCode}) -> auto-fill disabled for this attempt");
+                _gate.Cancel();
+                break;
+            case WriteStatus.Cancelled:
+                _info($"{auth} write cancelled (auto-fill stopped before write)");
+                break;
+            case WriteStatus.NotStarted:
+                _info($"{auth} write skipped: auto-fill stopped before write");
+                break;
+            default:
+                _warn($"{auth} write result unknown ({r.ErrorCategory} errorCode={r.ErrorCode}) -> auto-fill disabled for this attempt");
+                _gate.Cancel();
+                break;
+        }
     }
 
     private void Handle(List<LoginFlow.Step> steps)
@@ -90,71 +134,49 @@ internal sealed class AutoFillInjector
                         continue;
                     }
                     var reqId = NextRequestId();
-                    AuthEvent(DiagEvent.AuthRequested, "password", reqId);
-                    _info($"auth request: password (request={reqId}) -> injecting");
+                    AuthEvent(DiagEvent.AuthRequested, "password", reqId, phase: "queued");
+                    _info($"auth request: password (request={reqId}) -> queued");
                     _tasks.Add(Task.Run(() =>
                     {
+                        byte[]? b = null;
                         try
                         {
-                            if (_gate.TryWrite(_flow, () =>
-                                {
-                                    var b = Encoding.UTF8.GetBytes(_password + "\r");
-                                    _write(b);
-                                    Writes.Add(b);
-                                }))
-                            {
-                                AuthEvent(DiagEvent.AuthDeliveryResult, "password", reqId, action: "delivered");
-                                _info("password injected");
-                            }
-                            else
-                            {
-                                AuthEvent(DiagEvent.AuthDeliveryResult, "password", reqId, action: "skipped");
-                                _info("password inject skipped: auto-fill stopped/cancelled before write");
-                            }
+                            b = Encoding.UTF8.GetBytes(_password + "\r");
+                            var r = _gate.TryWrite(_flow, () => _write(b));
+                            RecordDelivery("password", reqId, r);
                         }
                         catch (Exception ex)
                         {
-                            AuthEvent(DiagEvent.AuthDeliveryResult, "password", reqId, action: "failed", ex: ex);
-                            _error($"password inject failed: {Diag.ErrorSummary(ex)}");
+                            // 写入回调抛异常：无法确认是否已部分写出 → 结果未知，不当作成功、不重发。
+                            RecordDelivery("password", reqId, WriteResult.UnknownW(Diag.ErrorCategoryOf(ex), Diag.ErrorCodeOf(ex)));
                         }
+                        finally { if (b is not null) Array.Clear(b); }
                     }));
                 }
                 else if (step == LoginFlow.Step.SendOtp)
                 {
                     var reqId = NextRequestId();
-                    AuthEvent(DiagEvent.AuthRequested, "otp", reqId);
-                    _info($"auth request: otp (request={reqId}) -> injecting");
+                    AuthEvent(DiagEvent.AuthRequested, "otp", reqId, phase: "queued");
+                    _info($"auth request: otp (request={reqId}) -> queued");
                     _tasks.Add(Task.Run(() =>
                     {
+                        byte[]? b = null;
                         try
                         {
                             var code = _makeOtp(_gate.Token);
-                            if (_gate.TryWrite(_flow, () =>
-                                {
-                                    var b = Encoding.ASCII.GetBytes(code + "\r");
-                                    _write(b);
-                                    Writes.Add(b);
-                                }))
-                            {
-                                AuthEvent(DiagEvent.AuthDeliveryResult, "otp", reqId, action: "delivered");
-                                _info("otp injected");
-                            }
-                            else
-                            {
-                                AuthEvent(DiagEvent.AuthDeliveryResult, "otp", reqId, action: "skipped");
-                                _info("otp inject skipped: auto-fill stopped/cancelled before write");
-                            }
+                            b = Encoding.ASCII.GetBytes(code + "\r");
+                            var r = _gate.TryWrite(_flow, () => _write(b));
+                            RecordDelivery("otp", reqId, r);
                         }
                         catch (OperationCanceledException)
                         {
-                            AuthEvent(DiagEvent.AuthDeliveryResult, "otp", reqId, action: "cancelled");
-                            _info("otp inject cancelled (auto-fill stopped before write)");
+                            RecordDelivery("otp", reqId, WriteResult.Cancelled);
                         }
                         catch (Exception ex)
                         {
-                            AuthEvent(DiagEvent.AuthDeliveryResult, "otp", reqId, action: "failed", ex: ex);
-                            _error($"otp inject failed: {Diag.ErrorSummary(ex)}");
+                            RecordDelivery("otp", reqId, WriteResult.UnknownW(Diag.ErrorCategoryOf(ex), Diag.ErrorCodeOf(ex)));
                         }
+                        finally { if (b is not null) Array.Clear(b); }
                     }));
                 }
                 else if (step == LoginFlow.Step.Stop)

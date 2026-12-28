@@ -421,8 +421,8 @@ internal static class SelfTest
             var steps = gate.Feed(f, B("Password: "));
             Check(steps.Contains(LoginFlow.Step.SendPassword), "闸门：Password: → SendPassword 动作");
             bool wrote = false;
-            var ok = gate.TryWrite(f, () => wrote = true);
-            Check(ok && wrote, "闸门：状态还在认证中 → TryWrite 写入成功");
+            var r = gate.TryWrite(f, () => { wrote = true; return WriteResult.Complete(1); });
+            Check(r.IsComplete && wrote, "闸门：状态还在认证中 → TryWrite 写入成功（Complete）");
         }
         {
             // 复核者场景：OTP 提示 → 任务在等下一个时间窗；期间用户手动输入验证码并成功（Last login 出现）→ 取消 → 不写
@@ -434,8 +434,8 @@ internal static class SelfTest
             Check(s2.Contains(LoginFlow.Step.Stop) && f.SessionEntered, "闸门：用户已登录（Last login 出现）→ Stop");
             gate.Cancel();
             bool wrote = false;
-            var ok = gate.TryWrite(f, () => wrote = true);
-            Check(!ok && !wrote, "P1-4：等待中的 OTP 任务被取消后，TryWrite 锁内复查 → 不写（不会把验证码打进已登录终端）");
+            var r = gate.TryWrite(f, () => { wrote = true; return WriteResult.Complete(1); });
+            Check(r.Status == WriteStatus.Cancelled && !wrote, "P1-4：等待中的 OTP 任务被取消后，TryWrite 锁内复查 → 不写（不会把验证码打进已登录终端）");
         }
         {
             var gate = new InjectionGate();
@@ -443,7 +443,7 @@ internal static class SelfTest
             gate.Feed(f, B("Password: "));
             gate.Cancel(); // 连接结束
             bool wrote = false;
-            Check(!gate.TryWrite(f, () => wrote = true) && !wrote, "P1-4：连接结束时 Cancel → 之后 TryWrite 不写");
+            Check(gate.TryWrite(f, () => { wrote = true; return WriteResult.Complete(1); }).Status == WriteStatus.Cancelled && !wrote, "P1-4：连接结束时 Cancel → 之后 TryWrite 不写");
         }
         {
             var gate = new InjectionGate();
@@ -452,7 +452,7 @@ internal static class SelfTest
             bool wrote = false;
             gate.Cancel();
             // 取消后即使 flow 仍 CanAutoFill（连接结束时的典型情形）也不许写
-            Check(!gate.TryWrite(f, () => wrote = true) && !wrote, "P1-4：Cancel 后即使 flow 仍可填也不写（取消优先）");
+            Check(gate.TryWrite(f, () => { wrote = true; return WriteResult.Complete(1); }).Status == WriteStatus.Cancelled && !wrote, "P1-4：Cancel 后即使 flow 仍可填也不写（取消优先）");
         }
         {
             var cts = new CancellationTokenSource();
@@ -888,51 +888,51 @@ internal static class SelfTest
             var rig = new FlowRig(new Profile { Name = "n1", Secret = "JBSWY3DPEHPK3PXP", Password = null });
             rig.Feed("(pezhao@lxplus.cern.ch) Password: ");
             rig.AdvanceTick(500); rig.Finish();
-            Check(rig.WritesRaw.Count == 0 && !rig.Flow.PasswordSent && rig.Flow.PasswordPromptSeen,
-                "① Password=null + Password:（Tick 确认后）→ 零写入、无空回车；仍识别到密码提示", $"writes={rig.WritesRaw.Count} pwdSent={rig.Flow.PasswordSent} seen={rig.Flow.PasswordPromptSeen}");
+            Check(rig.WriteCalls == 0 && !rig.Flow.PasswordSent && rig.Flow.PasswordPromptSeen,
+                "① Password=null + Password:（Tick 确认后）→ 零写入、无空回车；仍识别到密码提示", $"writes={rig.WriteCalls} pwdSent={rig.Flow.PasswordSent} seen={rig.Flow.PasswordPromptSeen}");
         }
         {
             var rig = new FlowRig(new Profile { Name = "n2", Secret = "JBSWY3DPEHPK3PXP", Password = "" });
             rig.Feed("Password: ");
             rig.AdvanceTick(500); rig.Finish();
-            Check(rig.WritesRaw.Count == 0 && !rig.Flow.PasswordSent, "① Password=\"\" + 密码提示 → 零写入（不写空回车）");
+            Check(rig.WriteCalls == 0 && !rig.Flow.PasswordSent, "① Password=\"\" + 密码提示 → 零写入（不写空回车）");
         }
         {
             // ① 未保存密码：密码提示 → CERN 验证码提示 → 只写出验证码一次
             var rig = new FlowRig(new Profile { Name = "n3", Secret = "JBSWY3DPEHPK3PXP", Password = null });
             rig.Feed("(pezhao@lxplus.cern.ch) Password: ");
             rig.AdvanceTick(500); rig.Finish();
-            Check(rig.WritesRaw.Count == 0 && rig.Flow.PasswordPromptSeen && !rig.Flow.PasswordSent, "① 未保存密码：密码提示后没有写任何东西");
+            Check(rig.WriteCalls == 0 && rig.Flow.PasswordPromptSeen && !rig.Flow.PasswordSent, "① 未保存密码：密码提示后没有写任何东西");
             rig.Feed("(pezhao@lxplus.cern.ch) Your 2nd factor (pezhao): ");
             rig.AdvanceTick(500); rig.Finish();
-            Check(rig.Writes.Count == 1 && rig.Writes[0] == "246810\r" && rig.Flow.OtpSent && !rig.Flow.PasswordSent,
-                "① 未保存密码：随后 CERN 验证码提示 → 只写出验证码一次（6 位 + 回车）", string.Join("|", rig.Writes));
+            Check(rig.WriteCalls == 1 && rig.SawOtp && !rig.SawOther && rig.Flow.OtpSent && !rig.Flow.PasswordSent,
+                "① 未保存密码：随后 CERN 验证码提示 → 只写出验证码一次（6 位 + 回车）", $"calls={rig.WriteCalls} pw={rig.SawPassword} otp={rig.SawOtp} other={rig.SawOther}");
         }
         {
             // ① 未保存密码 + 密码提示重复 → 无写入、不 AuthRejected
             var rig = new FlowRig(new Profile { Name = "n4", Secret = "JBSWY3DPEHPK3PXP", Password = null });
             rig.Feed("Password: "); rig.AdvanceTick(500); rig.Finish();
             rig.Feed("\r\nPassword: "); rig.AdvanceTick(500); rig.Finish();
-            Check(rig.WritesRaw.Count == 0 && !rig.Flow.AuthRejected, "① 未保存密码 + 密码提示重复 → 零写入、不 AuthRejected", $"writes={rig.WritesRaw.Count} rej={rig.Flow.AuthRejected}");
+            Check(rig.WriteCalls == 0 && !rig.Flow.AuthRejected, "① 未保存密码 + 密码提示重复 → 零写入、不 AuthRejected", $"writes={rig.WriteCalls} rej={rig.Flow.AuthRejected}");
         }
         {
             // ① 已保存非空密码（含空格、末尾有空格）：原样发一次，不 Trim
             var rig = new FlowRig(new Profile { Name = "s1", Secret = "JBSWY3DPEHPK3PXP", Password = "pw with space " });
             rig.Feed("(pezhao@lxplus.cern.ch) Password: ");
             rig.AdvanceTick(500); rig.Finish();
-            Check(rig.Writes.Count == 1 && rig.Writes[0] == "pw with space \r" && rig.Flow.PasswordSent,
-                "已保存密码：密码提示 → 写出一次密码原文（不 Trim，含空格）+ 回车", string.Join("|", rig.Writes));
+            Check(rig.WriteCalls == 1 && rig.SawPassword && !rig.SawOther && rig.Flow.PasswordSent,
+                "已保存密码：密码提示 → 写出一次密码原文（不 Trim，含空格）+ 回车", $"calls={rig.WriteCalls} pw={rig.SawPassword} otp={rig.SawOtp} other={rig.SawOther}");
             rig.Feed("\r\n(pezhao@lxplus.cern.ch) Password: "); rig.AdvanceTick(500); rig.Finish();
-            Check(rig.WritesRaw.Count == 1 && rig.Flow.AuthRejected,
-                "已保存密码：密码提示重复 → 不写第二次，记 AuthRejected（自动密码被拒）", $"writes={rig.WritesRaw.Count} rej={rig.Flow.AuthRejected}");
+            Check(rig.WriteCalls == 1 && rig.Flow.AuthRejected,
+                "已保存密码：密码提示重复 → 不写第二次，记 AuthRejected（自动密码被拒）", $"writes={rig.WriteCalls} rej={rig.Flow.AuthRejected}");
         }
         {
             // ① 歧义提示 → 零写入（不双填，也不发空回车）
             var rig = new FlowRig(flowProfile);
             rig.Feed("One-time password: ");
             rig.AdvanceTick(500); rig.Finish();
-            Check(rig.WritesRaw.Count == 0 && !rig.Flow.PasswordSent && !rig.Flow.OtpSent,
-                "① 歧义 One-time password: → 零写入（密码/验证码都不发）", string.Join("|", rig.Writes));
+            Check(rig.WriteCalls == 0 && !rig.Flow.PasswordSent && !rig.Flow.OtpSent,
+                "① 歧义 One-time password: → 零写入（密码/验证码都不发）", $"calls={rig.WriteCalls} pw={rig.SawPassword} otp={rig.SawOtp} other={rig.SawOther}");
         }
 
         Console.WriteLine("[15b] 发送集成测试：窗口到期之后（不再写 / 仍观察 / 取消等待中的任务 / 日志一致）");
@@ -941,8 +941,8 @@ internal static class SelfTest
             rig.Feed("Password: "); rig.AdvanceTick(500); rig.Finish();   // 已写 1 次密码
             rig.AdvanceTick(61000);                                        // 窗口到期（无新输出，Tick 触发）
             rig.Feed("Your 2nd factor (pezhao): "); rig.AdvanceTick(500); rig.Finish();
-            Check(rig.WritesRaw.Count == 1 && !rig.Flow.OtpSent,
-                "② 窗口到期后出现验证码提示 → 不再发送验证码（总写入仍只有先前那次密码）", $"writes={rig.WritesRaw.Count} otpSent={rig.Flow.OtpSent}");
+            Check(rig.WriteCalls == 1 && !rig.Flow.OtpSent,
+                "② 窗口到期后出现验证码提示 → 不再发送验证码（总写入仍只有先前那次密码）", $"writes={rig.WriteCalls} otpSent={rig.Flow.OtpSent}");
         }
         {
             var rig = new FlowRig(flowProfile);
@@ -955,7 +955,7 @@ internal static class SelfTest
                 "② 状态一致：StopReason 仍是窗口到期；未确认登录；不可再填充", $"stop={rig.Flow.StopReason}");
             Check(rig.Logs.Any(l => l.Contains("observed after auto-fill stopped") && l.Contains("Permission denied") && l.Contains("expired")),
                 "② 日志表达这个过程：auth rejected (observed after auto-fill stopped: auto-fill window expired …): … Permission denied …", string.Join(" || ", rig.Logs));
-            Check(rig.WritesRaw.Count == 1, "② 到期+被拒后没有额外写入（总写入 1 次）");
+            Check(rig.WriteCalls == 1, "② 到期+被拒后没有额外写入（总写入 1 次）");
         }
         {
             // ② 窗口到期时 OTP 任务还在等（假 makeOtp 阻塞到取消）→ 取消 → 最终写入 0
@@ -969,8 +969,8 @@ internal static class SelfTest
             rig.Feed("Your 2nd factor (pezhao): "); rig.AdvanceTick(500);   // OTP 任务已启动、在等
             rig.AdvanceTick(61000);                                          // 窗口到期 → Stop → gate.Cancel → 任务取消
             var idle = rig.Finish();
-            Check(rig.WritesRaw.Count == 0 && idle && rig.Flow.OtpSent, "② 窗口到期时验证码任务仍在等待 → 被取消，最终写入 0 次", $"writes={rig.WritesRaw.Count} idle={idle}");
-            Check(rig.Logs.Any(l => l.Contains("otp inject cancelled")), "② 日志里有 otp inject cancelled（取消路径）", string.Join(" || ", rig.Logs));
+            Check(rig.WriteCalls == 0 && idle && rig.Flow.OtpSent, "② 窗口到期时验证码任务仍在等待 → 被取消，最终写入 0 次", $"writes={rig.WriteCalls} idle={idle}");
+            Check(rig.Logs.Any(l => l.Contains("otp write cancelled")), "② 日志里有 otp write cancelled（取消路径）", string.Join(" || ", rig.Logs));
         }
         {
             // ② 首次连接就超时、没有任何成功证据 → 不能 SessionEntered / everHealthy（由调用方按 SessionEntered 判）
@@ -1066,31 +1066,31 @@ internal static class SelfTest
             var rig = new FlowRig(flowProfile);
             rig.Feed("Password: \x1b[?25h");
             rig.AdvanceTick(500); rig.Finish();
-            Check(rig.Writes.Count == 1 && rig.Writes[0] == "pw-test\r", "③ Password: + 光标显示控制序列 → Tick 后仍写出密码一次", string.Join("|", rig.Writes));
+            Check(rig.WriteCalls == 1 && rig.SawPassword && !rig.SawOther, "③ Password: + 光标显示控制序列 → Tick 后仍写出密码一次", $"calls={rig.WriteCalls} pw={rig.SawPassword} otp={rig.SawOtp} other={rig.SawOther}");
         }
         {
             // ③ 提示前后带颜色设置和重置
             var rig = new FlowRig(flowProfile);
             rig.Feed("\x1b[1;31mPassword:\x1b[0m ");
             rig.AdvanceTick(500); rig.Finish();
-            Check(rig.Writes.Count == 1 && rig.Writes[0] == "pw-test\r", "③ 提示前后带颜色设置/重置 → 正常写出密码一次", string.Join("|", rig.Writes));
+            Check(rig.WriteCalls == 1 && rig.SawPassword && !rig.SawOther, "③ 提示前后带颜色设置/重置 → 正常写出密码一次", $"calls={rig.WriteCalls} pw={rig.SawPassword} otp={rig.SawOtp} other={rig.SawOther}");
         }
         {
             // ③ 控制序列后出现真实正文 → 不算提示（保留 Password: hunter2 的保护）
             var rig = new FlowRig(flowProfile);
             rig.Feed("Password: \x1b[?25h hunter2\r\n");
             rig.AdvanceTick(500); rig.Finish();
-            Check(rig.WritesRaw.Count == 0 && !rig.Flow.PasswordSent, "③ 控制序列后还有真实正文（Password: … hunter2）→ 不当作提示、不写密码", $"writes={rig.WritesRaw.Count}");
+            Check(rig.WriteCalls == 0 && !rig.Flow.PasswordSent, "③ 控制序列后还有真实正文（Password: … hunter2）→ 不当作提示、不写密码", $"writes={rig.WriteCalls}");
         }
         {
             // ③ 不完整控制序列：先不确认（保守），补齐后正常触发
             var rig = new FlowRig(flowProfile);
             rig.Feed("Password: \x1b[?25");
             rig.AdvanceTick(500); rig.Finish();
-            Check(rig.WritesRaw.Count == 0 && !rig.Flow.PasswordSent, "③ 不完整控制序列（\\x1b[?25 未收完）→ 保守：不确认提示、不写密码", $"writes={rig.WritesRaw.Count}");
+            Check(rig.WriteCalls == 0 && !rig.Flow.PasswordSent, "③ 不完整控制序列（\\x1b[?25 未收完）→ 保守：不确认提示、不写密码", $"writes={rig.WriteCalls}");
             rig.Feed("h"); // 补齐 CSI 终止字节
             rig.AdvanceTick(500); rig.Finish();
-            Check(rig.Writes.Count == 1 && rig.Writes[0] == "pw-test\r", "③ 序列补齐后（同一候选）→ 正常写出密码一次", string.Join("|", rig.Writes));
+            Check(rig.WriteCalls == 1 && rig.SawPassword && !rig.SawOther, "③ 序列补齐后（同一候选）→ 正常写出密码一次", $"calls={rig.WriteCalls} pw={rig.SawPassword} otp={rig.SawOtp} other={rig.SawOther}");
         }
         {
             // ③ 控制序列在不同字节位置被切分：逐切分点喂（中间穿插 Tick）→ 结果与整块一致（写且只写一次）
@@ -1112,7 +1112,7 @@ internal static class SelfTest
                     rig.Feed(bytes[i..]);
                     rig.AdvanceTick(500);
                     rig.Finish();
-                    if (!(rig.Writes.Count == 1 && rig.Writes[0] == "pw-test\r")) bad.Add($"{text.Replace("\x1b", "ESC")}@{i} -> writes={rig.Writes.Count}");
+                    if (!(rig.WriteCalls == 1 && rig.SawPassword && !rig.SawOther)) bad.Add($"{text.Replace("\x1b", "ESC")}@{i} -> writes={rig.WriteCalls}");
                 }
             }
             Check(bad.Count == 0, "③ 三种带控制序列的提示在全部字节切分点（块间穿插 Tick）结果都一致：恰好写出密码一次", bad.Count > 0 ? string.Join(" ; ", bad.Take(6)) : null);
@@ -1121,14 +1121,14 @@ internal static class SelfTest
             // ③ 可见文本等价：无控制序列 vs 各种控制序列/切分 → 写出完全相同的字节
             var rigPlain = new FlowRig(flowProfile);
             rigPlain.Feed("Password: "); rigPlain.AdvanceTick(500); rigPlain.Finish();
-            var baseline = string.Join("|", rigPlain.Writes);
-            Check(baseline == "pw-test\r", "③ 基线（无控制序列）写出 pw-test\\r");
+            var baseline = (rigPlain.WriteCalls, rigPlain.SawPassword, rigPlain.SawOtp, rigPlain.SawOther);
+            Check(rigPlain.WriteCalls == 1 && rigPlain.SawPassword && !rigPlain.SawOther, "③ 基线（无控制序列）写出密码一次（与预期完全一致）");
             var bad = new List<string>();
             foreach (var text in new[] { "\x1b[?25hPassword: \x1b[0m", "Password:\x1b[0m ", "\x1b[2K\x1b[1mPassword: " })
             {
                 var rig = new FlowRig(flowProfile);
                 rig.Feed(text); rig.AdvanceTick(500); rig.Finish();
-                if (string.Join("|", rig.Writes) != baseline) bad.Add(text.Replace("\x1b", "ESC"));
+                if ((rig.WriteCalls, rig.SawPassword, rig.SawOtp, rig.SawOther) != baseline) bad.Add(text.Replace("\x1b", "ESC"));
             }
             Check(bad.Count == 0, "③ 可见文本等价的几种控制序列写法 → 写出与基线一致的字节", string.Join(" ; ", bad));
         }
@@ -1139,8 +1139,8 @@ internal static class SelfTest
             var rigSplit = new FlowRig(flowProfile);
             rigSplit.Feed("\x1b[?25lPassword: "); rigSplit.AdvanceTick(200); rigSplit.Tick();
             rigSplit.Feed("\x1b[?25h"); rigSplit.AdvanceTick(500); rigSplit.Finish();
-            Check(rigWhole.Writes.Count == 1 && string.Join("|", rigWhole.Writes) == string.Join("|", rigSplit.Writes),
-                "③ 提示与控制序列同块 / 分两块（块间 Tick）→ 写出相同字节", $"whole={string.Join("|", rigWhole.Writes)} split={string.Join("|", rigSplit.Writes)}");
+            Check(rigWhole.WriteCalls == 1 && rigWhole.SawPassword && (rigWhole.WriteCalls, rigWhole.SawPassword, rigWhole.SawOtp, rigWhole.SawOther) == (rigSplit.WriteCalls, rigSplit.SawPassword, rigSplit.SawOtp, rigSplit.SawOther),
+                "③ 提示与控制序列同块 / 分两块（块间 Tick）→ 写出相同字节", $"whole={$"calls={rigWhole.WriteCalls} pw={rigWhole.SawPassword} otp={rigWhole.SawOtp} other={rigWhole.SawOther}"} split={$"calls={rigSplit.WriteCalls} pw={rigSplit.SawPassword} otp={rigSplit.SawOtp} other={rigSplit.SawOther}"}");
         }
 
 
@@ -1203,7 +1203,7 @@ internal static class SelfTest
             rig.Feed("(pezhao@lxplus.cern.ch) Password: "); rig.AdvanceTick(500); rig.Finish();
             Check(rig.Flow.AuthRejected && rig.Flow.AuthRejectedReason is not null && rig.Flow.AuthRejectedReason!.Contains("password prompt appeared again"),
                 "③ 生产路径：超时后重复 Password: → Tick 后仍判 AuthRejected", $"rej={rig.Flow.AuthRejected} why={rig.Flow.AuthRejectedReason}");
-            Check(rig.WritesRaw.Count == 1, "③ 超时后重复提示不再写入（总写入仍只有先前那次密码）", $"writes={rig.WritesRaw.Count}");
+            Check(rig.WriteCalls == 1, "③ 超时后重复提示不再写入（总写入仍只有先前那次密码）", $"writes={rig.WriteCalls}");
         }
         {
             // ③ 生产路径：OTP 已发 + 超时 + 重复 2nd factor 提示 → AuthRejected
@@ -1343,7 +1343,7 @@ internal static class SelfTest
                 rig.Feed(text[prev..]);
                 rig.AdvanceTick(500);
                 rig.Finish();
-                return (rig.Flow.SessionEntered, rig.Flow.AuthRejected, rig.WritesRaw.Count);
+                return (rig.Flow.SessionEntered, rig.Flow.AuthRejected, rig.WriteCalls);
             }
             string o1 = "[user@host ~]$ \r\ncat: /some/file: Permission denied\r\n[user@host ~]$ ";
             var w1 = RigRun(o1, Array.Empty<int>());
@@ -1684,6 +1684,325 @@ internal static class SelfTest
             Check(SshCommandLine.AugmentKeepAlive(already).Args.SequenceEqual(already.Args), "已有 ServerAliveInterval → 不重复补保活");
         }
 
+        Console.WriteLine("[24] R3：观测时序 / 唯一终态 / 写入结果 / 维护清理 / 日志队列 / atMs");
+        {
+            // ---- 24.1 子进程先退出、最后一段输出稍后到达：尾部事实参与汇总，汇总后只做一次决定 ----
+            {
+                var rig = new FlowRig(flowProfile);
+                long clock = 0;
+                var owner = new SessionOwner("p", () => clock);
+                owner.ChildStarted();
+                clock = 100; owner.ChildExitObserved(true, true, 255);
+                rig.Feed("\r\nLast login: Fri Dec 19 13:00:00 2026 from 1.2.3.4\r\n[pezhao@lxplus.cern.ch ~]$ ");
+                Check(rig.Flow.SessionEntered, "R3 尾部：子进程退出后到达的最后一段输出仍参与本轮汇总（进入会话证据在尾部输出里被识别）");
+                clock = 200; owner.OutputEnded("eof"); owner.InputEnded("eof"); owner.PumpJoined(true, true);
+                clock = 300; owner.CleanupDone(CleanupState.Clean, false); owner.Seal();
+                var facts = new RetryFacts
+                {
+                    ExitCodeKnown = true, ExitCode = 255, Cleanup = CleanupState.Clean, CommandKind = CommandKind.InteractiveSsh, AutoReconnect = true,
+                    Target = rig.Flow.SessionEntered ? TargetEvidence.TerminalOnly : TargetEvidence.Unknown, TargetConfirmedAtMs = null,
+                    DisconnectAtMs = 100, FaultTrust = FaultTrust.None,
+                    CredentialTouched = rig.Flow.PasswordPromptSeen || rig.Flow.PasswordSent || rig.Flow.OtpSent,
+                };
+                var o1 = new RetryBudget(new RetryPolicy { Jitter = false }, () => 1000).Decide(facts);
+                Check(o1.Action == RetryAction.Manual && o1.Reason == "terminal-evidence-only", "R3 尾部：用汇总后的事实做决定 → manual/terminal-evidence-only（终端文本不授权重试）", $"{o1.Action}/{o1.Reason}");
+                Check(owner.Decide(o1) && !owner.Decide(o1), "R3 唯一决策：同一 attempt 第二次 Decide 被拒绝（不写第二条 Decision）");
+                Check(owner.Ended(o1.Reason, true, 255) && !owner.Ended(o1.Reason, true, 255), "R3 唯一终态：SessionEnded 只能发一次");
+                var seq = string.Join(">", owner.Entries.Select(e => e.Event.ToString()));
+                Check(seq == "ChildStarted>ChildExited>PumpEnded>PumpEnded>PumpEnded>PumpEnded>CleanupDone>Decision>SessionEnded",
+                    "R3 顺序：ChildStarted>ChildExited>(output/input end + join×2)>CleanupDone>Decision>SessionEnded", seq);
+                Check(owner.Entries.First(e => e.Event == DiagEvent.ChildExited).AtMs == 100, "R3 时间：ChildExited 的 atMs 是检测点时间（100），不是后续写盘/汇总时间");
+            }
+
+            // ---- 24.2 输出先异常结束、子进程尚活着：先看到通道错误；不能声称已恢复 ----
+            {
+                long clock = 0;
+                var owner = new SessionOwner("p", () => clock);
+                owner.ChildStarted();
+                clock = 50; owner.OutputEnded("read-failed");
+                Check(owner.OutputEndObserved && !owner.ChildExitSeen, "R3 通道先失败：输出通道 read-failed 先被记下（子进程此时仍活着，退出尚未观察）");
+                clock = 400; owner.ChildExitObserved(true, true, 255);
+                owner.InputEnded("eof"); owner.PumpJoined(false, true);
+                clock = 500; owner.CleanupDone(CleanupState.Unknown, false); owner.Seal();
+                var o = new RetryBudget(new RetryPolicy { Jitter = false }, () => 1000).Decide(new RetryFacts
+                {
+                    ExitCodeKnown = true, ExitCode = 255, Cleanup = CleanupState.Unknown, ChannelFault = true,
+                    CommandKind = CommandKind.InteractiveSsh, AutoReconnect = true, Target = TargetEvidence.Unknown, DisconnectAtMs = 400,
+                });
+                Check(o.Action == RetryAction.Manual && o.Reason == "local-error", "R3 通道先失败：含通道错误 → manual/local-error（不得自动重开）", $"{o.Action}/{o.Reason}");
+                owner.Decide(o); owner.Ended(o.Reason, true, 255);
+                var list = owner.Entries.ToList();
+                var idxFail = list.FindIndex(e => e.Event == DiagEvent.PumpEnded && e.Fields.Action == "read-failed");
+                var idxExit = list.FindIndex(e => e.Event == DiagEvent.ChildExited);
+                Check(idxFail >= 0 && idxExit > idxFail, "R3 通道先失败：事件顺序上先看到通道错误，再看到子进程退出", $"failIdx={idxFail} exitIdx={idxExit}");
+                Check(!owner.Entries.Any(e => e.Event == DiagEvent.RetryScheduled), "R3 通道先失败：没有重试/恢复声明（05 实现有界收尾前如实报告缺口）");
+            }
+
+            // ---- 24.3 创建子进程失败：没有虚假的 ChildStarted/ChildExited；CleanupDone 先于 Decision，SessionEnded 最后 ----
+            {
+                long clock = 0;
+                var owner = new SessionOwner("p", () => clock);
+                clock = 10; owner.CleanupDone(CleanupState.Failed, false); owner.Seal();
+                var o = new RetryBudget(new RetryPolicy { Jitter = false }, () => 100).Decide(new RetryFacts
+                {
+                    ExitCodeKnown = false, Cleanup = CleanupState.Failed, CommandKind = CommandKind.InteractiveSsh, AutoReconnect = true,
+                });
+                clock = 20; owner.Decide(o); owner.Ended(o.Reason, false, 0);
+                var seq = string.Join(">", owner.Entries.Select(e => e.Event.ToString()));
+                Check(seq == "CleanupDone>Decision>SessionEnded", "R3 创建失败：没有虚假的 ChildStarted/ChildExited；CleanupDone 先于 Decision，SessionEnded 最后", seq);
+                Check(o.Action == RetryAction.Manual && o.Reason == "local-error", "R3 创建失败：退出码未知 → manual/local-error", $"{o.Action}/{o.Reason}");
+            }
+
+            // ---- 24.4 已预约后取消 / 改档：没有第二条本轮 Decision、没有新增启动、SessionEnded 恰好一次 ----
+            {
+                RetryFacts Trusted(long now) => new RetryFacts
+                {
+                    ExitCodeKnown = true, ExitCode = 255, Cleanup = CleanupState.Clean, CommandKind = CommandKind.InteractiveSsh, AutoReconnect = true,
+                    Target = TargetEvidence.Trusted, TargetConfirmedAtMs = now - 1000, DisconnectAtMs = now, TransportFault = "timeout", FaultTrust = FaultTrust.Trusted,
+                };
+                long now = 5000;
+                var budget = new RetryBudget(new RetryPolicy { MaxExtra = 2, Jitter = false }, () => now);
+                var owner = new SessionOwner("p", () => now);
+                owner.ChildStarted(); owner.ChildExitObserved(true, true, 255); owner.OutputEnded("eof"); owner.InputEnded("eof");
+                owner.PumpJoined(true, true); owner.CleanupDone(CleanupState.Clean, false); owner.Seal();
+                var o = budget.Decide(Trusted(now));
+                Check(o.Action == RetryAction.Retry, "R3 预约：可信正例 → Retry（只有纯逻辑可注入可信来源）", $"{o.Action}/{o.Reason}");
+                owner.Decide(o);
+                var res = budget.TryReserve(now, out _)!;
+                now += 1000;
+                budget.AbortReservation(res);
+                owner.RetryCancelled("profile-changed", "res-" + res.Id, "process");
+                owner.Ended("profile-changed", true, 255);
+                Check(owner.Entries.Count(e => e.Event == DiagEvent.Decision) == 1, "R3 改档：本轮 Decision 仍只有 1 条（没有第二条）");
+                Check(owner.Entries.Count(e => e.Event == DiagEvent.RetryCancelled) == 1 && owner.Entries.Count(e => e.Event == DiagEvent.SessionEnded) == 1,
+                    "R3 改档：RetryCancelled 带原预约 ID + 原因，SessionEnded 恰好一次");
+                Check(budget.ExtraLaunched == 0, "R3 改档：预约 ≠ 启动（ExtraLaunched=0，没有新增启动）");
+
+                long now2 = 6000;
+                var budget2 = new RetryBudget(new RetryPolicy { MaxExtra = 2, Jitter = false }, () => now2);
+                var owner2 = new SessionOwner("p", () => now2);
+                var o2 = budget2.Decide(Trusted(now2));
+                owner2.Decide(o2);
+                var res2 = budget2.TryReserve(now2, out _)!;
+                budget2.Cancel(); budget2.AbortReservation(res2);
+                owner2.Cancelled("user-cancelled", "user");
+                owner2.RetryCancelled("user-cancelled", "res-" + res2.Id, "user");
+                owner2.Ended("user-cancelled", false, 0, "stop", "user");
+                Check(owner2.Entries.Count(e => e.Event == DiagEvent.Decision) == 1 && owner2.Entries.Count(e => e.Event == DiagEvent.SessionEnded) == 1 &&
+                      budget2.ExtraLaunched == 0 && !budget2.TryConsume(res2, now2),
+                    "R3 等待中取消：没有第二条 Decision、SessionEnded 恰好一次、无新增启动、取消后 TryConsume 必失败");
+            }
+
+            // ---- 24.5 写入结果：全写/短写/失败/未知(零写)/无效句柄/取消/异常/晚到结果 + 诊断动作 ----
+            var oldHome24 = Environment.GetEnvironmentVariable("WTOP_HOME");
+            var oldDiag24 = Environment.GetEnvironmentVariable("WTOP_DIAG");
+            var home24 = MakeTempDir("wtop-r3w-");
+            Environment.SetEnvironmentVariable("WTOP_HOME", home24);
+            Environment.SetEnvironmentVariable("WTOP_DIAG", "1");
+            try
+            {
+                string[] Lines24(string sid)
+                {
+                    var path = Path.Combine(home24, "logs", "diag", sid + ".jsonl");
+                    return File.Exists(path) ? File.ReadAllLines(path) : Array.Empty<string>();
+                }
+                int CountAct(string[] lines, string action) => lines.Count(l => l.Contains("\"event\":\"AuthDeliveryResult\"") && l.Contains("\"action\":\"" + action + "\""));
+
+                (string[] lines, int calls) RunInj(string sid, string prompt, Func<byte[], WriteResult> writer,
+                    Action<AutoFillInjector>? during = null, Func<CancellationToken, string>? otp = null, bool tick = true)
+                {
+                    int calls = 0;
+                    var prof = new Profile { Name = "w", Secret = "JBSWY3DPEHPK3PXP", Password = "pw-fake-r3" };
+                    var clock = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
+                    var flow = new LoginFlow(prof, () => clock);
+                    var inj = new AutoFillInjector(flow, prof.Password, otp ?? (_ => "246810"), b => { Interlocked.Increment(ref calls); return writer(b); }, sessionId: sid, attempt: 1);
+                    inj.Feed(Encoding.UTF8.GetBytes(prompt));
+                    if (tick) { clock = clock.AddMilliseconds(500); inj.Tick(); }
+                    during?.Invoke(inj);
+                    inj.WaitIdle(8000);
+                    Diag.Flush(3000);
+                    return (Lines24(sid), calls);
+                }
+
+                var full = RunInj("s-r3w0001", "Password: ", b => WriteResult.Complete(b.Length));
+                Check(full.calls == 1 && CountAct(full.lines, "written") == 1 && full.lines.Any(l => l.Contains("\"event\":\"AuthRequested\"") && l.Contains("\"phase\":\"queued\"")),
+                    "R3 写入全写：1 次调用 → AuthDeliveryResult action=written（排队 phase=queued 另有事件）", $"calls={full.calls} written={CountAct(full.lines, "written")}");
+
+                var shortW = RunInj("s-r3w0002", "Password: ", b => WriteResult.Short(1));
+                Check(shortW.calls == 1 && CountAct(shortW.lines, "short-write") == 1 && CountAct(shortW.lines, "written") == 0,
+                    "R3 写入短写：action=short-write（不记 written；不重发）", $"calls={shortW.calls} short={CountAct(shortW.lines, "short-write")} written={CountAct(shortW.lines, "written")}");
+
+                var failedW = RunInj("s-r3w0003", "Password: ", b => WriteResult.FailedW("win32", 109));
+                Check(failedW.calls == 1 && CountAct(failedW.lines, "write-failed") == 1 && failedW.lines.Any(l => l.Contains("\"errorCode\":109")),
+                    "R3 写入失败：action=write-failed + 错误类别/码（不记 delivered/written）", $"calls={failedW.calls}");
+
+                var zeroW = RunInj("s-r3w0004", "Password: ", b => WriteResult.UnknownW("win32", 0));
+                Check(zeroW.calls == 1 && CountAct(zeroW.lines, "unknown") == 1 && CountAct(zeroW.lines, "written") == 0,
+                    "R3 写入零写/无法确认：action=unknown（不填 written）", $"calls={zeroW.calls} unknown={CountAct(zeroW.lines, "unknown")}");
+
+                var proc = new PtyRunner();
+                var invalid = proc.WriteInput(new byte[] { 1, 2, 3 });
+                Check(invalid.Status == WriteStatus.NotStarted, "R3 无效句柄：PtyRunner.WriteInput（未启动）→ NotStarted（不假装写入成功）", invalid.Status.ToString());
+                var nsW = RunInj("s-r3w0005", "Password: ", b => WriteResult.NotStarted);
+                Check(nsW.calls == 1 && CountAct(nsW.lines, "skipped") == 1, "R3 闸门拒绝：WriteResult NotStarted → action=skipped（未写）", $"calls={nsW.calls}");
+
+                // 取消：OTP 任务在等时间窗（_makeOtp 阻塞在可取消等待上）→ Cancel → cancelled，0 次写入
+                var cancelW = RunInj("s-r3w0006", "Your 2nd factor (user): ",
+                    b => WriteResult.Complete(b.Length), during: inj => { Thread.Sleep(120); inj.Cancel(); },
+                    otp: ct => { using var wait = new ManualResetEventSlim(false); wait.Wait(ct); return "246810"; });
+                Check(cancelW.calls == 0 && CountAct(cancelW.lines, "cancelled") == 1 && CountAct(cancelW.lines, "written") == 0,
+                    "R3 写入取消：排队后取消 → action=cancelled、0 次实际写入、无成功记录", $"calls={cancelW.calls} cancelled={CountAct(cancelW.lines, "cancelled")}");
+
+                // 异常：写入回调抛异常 → unknown（不当作成功，不重发）
+                var exW = RunInj("s-r3w0007", "Password: ", b => throw new InvalidOperationException("boom"), tick: true);
+                Check(exW.calls == 1 && CountAct(exW.lines, "unknown") == 1 && exW.lines.Any(l => l.Contains("\"errorCategory\":\"invalidop\"")),
+                    "R3 写入异常：action=unknown + 错误类别（不记 written）", $"calls={exW.calls}");
+
+                // 晚到结果：写入正在阻塞时请求取消 → 释放后该写入仍只记一条 written（不丢、不重复）
+                using var started = new ManualResetEventSlim(false);
+                using var release = new ManualResetEventSlim(false);
+                Task? cancelTask = null;
+                var lateW = RunInj("s-r3w0008", "Password: ", b => { started.Set(); release.Wait(3000); return WriteResult.Complete(b.Length); },
+                    during: inj =>
+                    {
+                        if (!started.Wait(3000)) return;
+                        cancelTask = Task.Run(() => inj.Cancel());
+                        Thread.Sleep(80);
+                        release.Set();
+                    });
+                try { cancelTask?.Wait(3000); } catch { }
+                Check(lateW.calls == 1 && CountAct(lateW.lines, "written") == 1 && CountAct(lateW.lines, "short-write") == 0 && CountAct(lateW.lines, "cancelled") == 0,
+                    "R3 晚到结果：已在进行的写入完成后只记 1 条 written（取消请求不产生重复终态）", $"calls={lateW.calls} written={CountAct(lateW.lines, "written")} cancelled={CountAct(lateW.lines, "cancelled")}");
+
+                // 短写后关闭后续自动写入：同一会话密码短写 → 随后的验证码提示不再写（0 额外调用）
+                {
+                    var prof2 = new Profile { Name = "w", Secret = "JBSWY3DPEHPK3PXP", Password = "pw-fake-r3" };
+                    var clock2 = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
+                    var flow2 = new LoginFlow(prof2, () => clock2);
+                    int calls2 = 0;
+                    var inj2 = new AutoFillInjector(flow2, prof2.Password, _ => "246810", b => { calls2++; return WriteResult.Short(1); }, sessionId: "s-r3w0009", attempt: 1);
+                    inj2.Feed(Encoding.UTF8.GetBytes("Password: "));
+                    clock2 = clock2.AddMilliseconds(500); inj2.Tick();
+                    inj2.Feed(Encoding.UTF8.GetBytes("\r\nYour 2nd factor (user): "));
+                    clock2 = clock2.AddMilliseconds(500); inj2.Tick();
+                    inj2.WaitIdle(8000); Diag.Flush(3000);
+                    var l9 = Lines24("s-r3w0009");
+                    Check(calls2 == 1 && CountAct(l9, "short-write") == 1 && CountAct(l9, "written") == 0,
+                        "R3 短写后关闭后续自动写入：随后验证码提示不再写入（总调用仍 1 次，不重发整份内容）", $"calls={calls2}");
+                }
+
+                // ---- 24.6 Diag atMs：写盘延迟不改变实际发生时间 ----
+                var sidAt = "s-r3at0001";
+                _ = Diag.ElapsedMs(sidAt);
+                Diag.Event(sidAt, 1, DiagEvent.ChildStarted, new DiagFields { Source = "process" }, atMs: 5);
+                Diag.Event(sidAt, 1, DiagEvent.ChildExited, new DiagFields { ExitCode = 255, Source = "process" }, atMs: 12);
+                Diag.Flush(3000);
+                var atLines = Lines24(sidAt);
+                int ElapsedOf(string ev) { var l = atLines.FirstOrDefault(x => x.Contains("\"event\":\"" + ev + "\"")); if (l is null) return -1; using var d = System.Text.Json.JsonDocument.Parse(l); return d.RootElement.GetProperty("elapsedMs").GetInt32(); }
+                DateTime TsOf(string ev) { var l = atLines.First(x => x.Contains("\"event\":\"" + ev + "\"")); using var d = System.Text.Json.JsonDocument.Parse(l); return DateTime.Parse(d.RootElement.GetProperty("tsUtc").GetString()!, null, System.Globalization.DateTimeStyles.AdjustToUniversal); }
+                var dt = (TsOf("ChildExited") - TsOf("ChildStarted")).TotalMilliseconds;
+                Check(ElapsedOf("ChildStarted") == 5 && ElapsedOf("ChildExited") == 12, "R3 atMs：elapsedMs 取事件实际发生时间（5 / 12），不是写盘时间", $"start={ElapsedOf("ChildStarted")} exit={ElapsedOf("ChildExited")}");
+                Check(dt >= 4 && dt <= 10, "R3 atMs：tsUtc 由同一差值回推（两次事件相差 7ms 左右）", $"dt={dt}ms");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("WTOP_HOME", oldHome24);
+                Environment.SetEnvironmentVariable("WTOP_DIAG", oldDiag24);
+                try { if (Directory.Exists(home24)) Directory.Delete(home24, true); } catch { }
+            }
+
+            // ---- 24.7 诊断维护：只删可证明归属、非活动、非重解析点的文件 ----
+            {
+                var dir = MakeTempDir("wtop-maint-");
+                try
+                {
+                    var now = new DateTime(2026, 12, 28, 12, 0, 0, DateTimeKind.Utc);
+                    for (int i = 0; i < 5; i++)
+                    {
+                        var n = $"s-old{i:D5}";
+                        var f = Path.Combine(dir, n + ".jsonl");
+                        File.WriteAllText(f, "x"); File.SetLastWriteTimeUtc(f, now.AddDays(-10));
+                        var f1 = f + ".1";
+                        File.WriteAllText(f1, "y"); File.SetLastWriteTimeUtc(f1, now.AddDays(-10));
+                    }
+                    var unrelated = new[] { "notes.txt", "ab.jsonl", "s-abcdef01.jsonl.bak", "s-abcdef01.jsonl.3", new string('x', 40) + ".jsonl", "wtop.log" };
+                    foreach (var n in unrelated)
+                    {
+                        var p = Path.Combine(dir, n);
+                        File.WriteAllText(p, "KEEP-" + n); File.SetLastWriteTimeUtc(p, now.AddDays(-30));
+                    }
+                    var actFile = Path.Combine(dir, "s-active01.jsonl");
+                    File.WriteAllText(actFile, "a"); File.SetLastWriteTimeUtc(actFile, now.AddDays(-10));
+                    var recentFile = Path.Combine(dir, "s-recent01.jsonl");
+                    File.WriteAllText(recentFile, "r"); File.SetLastWriteTimeUtc(recentFile, now.AddSeconds(-30));
+                    var dirLike = Path.Combine(dir, "s-dirfile1.jsonl");
+                    Directory.CreateDirectory(dirLike); Directory.SetLastWriteTimeUtc(dirLike, now.AddDays(-10));
+                    var active = new HashSet<string> { "s-active01" };
+                    var deleted = Diag.Maintain(dir, now, active, 50, TimeSpan.FromDays(7));
+                    Check(deleted == 10, "R3 维护：超过留存期的可归属会话组（jsonl + .1 滚动分片）被删（10 个文件）", $"deleted={deleted}");
+                    Check(!File.Exists(Path.Combine(dir, "s-old00000.jsonl")) && !File.Exists(Path.Combine(dir, "s-old00000.jsonl.1")), "R3 维护：旧会话与其滚动分片都删掉");
+                    Check(File.Exists(actFile), "R3 维护：进程内 active 集合里的活动会话即使超期也不删");
+                    Check(File.Exists(recentFile), "R3 维护：最近 2 分钟仍有写入的会话即使超期也不删");
+                    var keepOk = true;
+                    foreach (var n in unrelated)
+                    {
+                        var p = Path.Combine(dir, n);
+                        if (!File.Exists(p) || File.ReadAllText(p) != "KEEP-" + n || File.GetLastWriteTimeUtc(p) != now.AddDays(-30)) keepOk = false;
+                    }
+                    Check(keepOk, "R3 维护：无关文件/同名前缀/未知后缀的内容与时间戳保持不变");
+                    Check(Directory.Exists(dirLike), "R3 维护：名字像会话的目录不删除（只处理普通文件）");
+                }
+                finally { try { Directory.Delete(dir, true); } catch { } }
+            }
+            {
+                var dir = MakeTempDir("wtop-maint50-");
+                try
+                {
+                    var now = new DateTime(2026, 12, 28, 12, 0, 0, DateTimeKind.Utc);
+                    for (int i = 0; i < 55; i++)
+                    {
+                        var f = Path.Combine(dir, $"s-g{i:D5}.jsonl");
+                        File.WriteAllText(f, "x"); File.SetLastWriteTimeUtc(f, now.AddHours(-i - 1));
+                    }
+                    var active = new HashSet<string> { "s-g00054" };   // 最旧的一组是活动会话 → 不能删，也不占 50 个名额
+                    var deleted = Diag.Maintain(dir, now, active, 50, TimeSpan.FromDays(7));
+                    Check(deleted == 4, "R3 维护：超过最近 50 组 → 只删最旧的 4 个非活动组（活动组跳过、不占名额）", $"deleted={deleted}");
+                    Check(File.Exists(Path.Combine(dir, "s-g00054.jsonl")) && File.Exists(Path.Combine(dir, "s-g00049.jsonl")) && !File.Exists(Path.Combine(dir, "s-g00050.jsonl")),
+                        "R3 维护：50 组边界正确（活动的最旧组保留；第 51 组起删除）");
+                }
+                finally { try { Directory.Delete(dir, true); } catch { } }
+            }
+
+            // ---- 24.8 日志有界队列 + 后台写盘：暂停 writer 时入队不阻塞、队列满丢弃计数、Flush 有界 ----
+            {
+                var oldHomeLog = Environment.GetEnvironmentVariable("WTOP_HOME");
+                var homeLog = MakeTempDir("wtop-r3log-");
+                Environment.SetEnvironmentVariable("WTOP_HOME", homeLog);
+                Log.WriterPausedForTest = true;
+                try
+                {
+                    var before = Log.DroppedCount;
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    for (int i = 0; i < 5000; i++) Log.Info("r3logtest", "line " + i);
+                    sw.Stop();
+                    Check(sw.ElapsedMilliseconds < 2000, "R3 日志：writer 暂停时 5000 条日志入队不阻塞调用线程", $"elapsed={sw.ElapsedMilliseconds}ms");
+                    Check(Log.DroppedCount - before >= 5000 - 2048 - 5, "R3 日志：超过队列上限（2048）的日志被丢弃并计数", $"dropped={Log.DroppedCount - before}");
+                    var flushed = Log.Flush(200);
+                    Check(!flushed, "R3 日志：writer 暂停时 Flush 有界（200ms 超时返回 false，不无限等）", "flush=" + flushed);
+                    Log.WriterPausedForTest = false;
+                    var flushed2 = Log.Flush(8000);
+                    Check(flushed2, "R3 日志：恢复 writer 后队列可写完（Flush true）", "flush=" + flushed2);
+                    Check(File.Exists(Path.Combine(homeLog, "logs", "r3logtest.log")), "R3 日志：后台线程把日志写到隔离的 logs\\r3logtest.log");
+                }
+                finally
+                {
+                    Log.WriterPausedForTest = false;
+                    Environment.SetEnvironmentVariable("WTOP_HOME", oldHomeLog);
+                    try { if (Directory.Exists(homeLog)) Directory.Delete(homeLog, true); } catch { }
+                }
+            }
+        }
+
         Console.WriteLine();
         if (failed == 0)
         {
@@ -1704,18 +2023,49 @@ internal sealed class FlowRig
     public readonly AutoFillInjector Injector;
     public DateTime Clock;
     public readonly List<string> Logs = new();
-    public readonly List<byte[]> WritesRaw = new();
+    private readonly object _lock = new();
+    private readonly string _expectedPassword;
+    private readonly string _expectedOtp;
 
-    public FlowRig(Profile profile, Func<CancellationToken, string>? makeOtp = null)
+    /// <summary>R3：替身只记录调用次数与“是否符合预期”，不保存任何写入内容/长度。</summary>
+    public int WriteCalls { get; private set; }
+    public bool SawPassword { get; private set; }
+    public bool SawOtp { get; private set; }
+    public bool SawOther { get; private set; }
+
+    /// <summary>替身要模拟的写入结果（默认完整写入）。</summary>
+    public WriteStatus NextStatus { get; set; } = WriteStatus.Complete;
+
+    public FlowRig(Profile profile, Func<CancellationToken, string>? makeOtp = null, string expectedOtp = "246810")
     {
         Clock = new DateTime(2026, 12, 19, 10, 0, 0, DateTimeKind.Utc);
         Flow = new LoginFlow(profile, () => Clock);
+        _expectedPassword = (profile.Password ?? "") + "\r";
+        _expectedOtp = expectedOtp + "\r";
         Injector = new AutoFillInjector(Flow, profile.Password, makeOtp ?? (_ => "246810"),
-            write: b => WritesRaw.Add(b),
+            write: b =>
+            {
+                var s = Encoding.UTF8.GetString(b);
+                lock (_lock)
+                {
+                    WriteCalls++;
+                    if (profile.Password is { Length: > 0 } && s == _expectedPassword) SawPassword = true;
+                    else if (s == _expectedOtp) SawOtp = true;
+                    else SawOther = true;
+                }
+                return NextStatus switch
+                {
+                    WriteStatus.Complete => WriteResult.Complete(b.Length),
+                    WriteStatus.ShortWrite => WriteResult.Short(Math.Max(1, b.Length - 1)),
+                    WriteStatus.Failed => WriteResult.FailedW("win32", 109),
+                    WriteStatus.Unknown => WriteResult.UnknownW("io", 0),
+                    WriteStatus.NotStarted => WriteResult.NotStarted,
+                    WriteStatus.Cancelled => WriteResult.Cancelled,
+                    _ => WriteResult.Complete(b.Length),
+                };
+            },
             info: m => Logs.Add("I " + m), warn: m => Logs.Add("W " + m), error: m => Logs.Add("E " + m));
     }
-
-    public List<string> Writes => WritesRaw.Select(b => Encoding.UTF8.GetString(b)).ToList();
 
     public void Feed(string s) => Injector.Feed(Encoding.UTF8.GetBytes(s));
     public void Feed(byte[] b) => Injector.Feed(b);

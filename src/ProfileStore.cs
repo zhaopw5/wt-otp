@@ -280,7 +280,7 @@ public static class ProfileStore
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"[warn] {Path.GetFileName(file)}: {ex.Message}");
+                Console.Error.WriteLine($"[warn] profile read failed: {Diag.ErrorSummary(ex)}");
             }
         }
         return list;

@@ -121,7 +121,7 @@ internal sealed class MainForm : Form
         {
             ApplyTexts();
             RefreshProfiles();
-            Log.Info("gui", $"manager start: home={ProfileStore.HomeDir} profiles={_list.Items.Count}");
+            Log.Info("gui", $"manager start: profiles={_list.Items.Count}");
             _timer.Start();
             BeginInvoke(new Action(() =>
             {
@@ -277,7 +277,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            Log.Error("gui", $"save failed: {profile.Name}: {Diag.ErrorSummary(ex)}");
+            Log.Error("gui", $"save failed: {Diag.ErrorSummary(ex)}");
             MessageBox.Show(this, I18n.T("gui.err.saveFailed", Diag.ErrorSummary(ex)), I18n.T("gui.errorTitle"),
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return false;
@@ -305,7 +305,7 @@ internal sealed class MainForm : Form
                 if (ans != DialogResult.Yes) return;
             }
             if (!TrySaveProfile(result)) return;
-            try { ProfileStore.Delete(current.Name); } catch (Exception ex) { Log.Error("gui", $"delete old failed: {current.Name}: {Diag.ErrorSummary(ex)}"); }
+            try { ProfileStore.Delete(current.Name); } catch (Exception ex) { Log.Error("gui", $"delete old failed: {Diag.ErrorSummary(ex)}"); }
         }
         else
         {
@@ -385,13 +385,13 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, ex.Message, I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, I18n.T("gui.err.copyFailed", Diag.ErrorSummary(ex)), I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
     private void ConnectByName(string name)
     {
-        ConnectLog($"connectByName: {name} items={_list.Items.Count}");
+        ConnectLog($"connectByName: items={_list.Items.Count}");
         for (int i = 0; i < _list.Items.Count; i++)
         {
             if (_list.Items[i].Tag is Profile p && string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase))
@@ -402,7 +402,7 @@ internal sealed class MainForm : Form
                 return;
             }
         }
-        ConnectLog($"connectByName: profile {name} not found");
+        ConnectLog("connectByName: profile not found");
     }
 
     private void OpenInstallFolder()
@@ -415,7 +415,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, ex.Message, I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, I18n.T("gui.err.openInstallFailed", Diag.ErrorSummary(ex)), I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -430,7 +430,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, ex.Message, I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, I18n.T("gui.err.openLogsFailed", Diag.ErrorSummary(ex)), I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -454,7 +454,7 @@ internal sealed class MainForm : Form
     private void ConnectSelected()
     {
         var p = SelectedProfile;
-        ConnectLog($"connect requested: profile={(p?.Name ?? "<null>")} selected={_list.SelectedItems.Count}");
+        ConnectLog($"connect requested: selected={_list.SelectedItems.Count}");
         if (p is null) return;
 
         var command = p.BuildDefaultCommand();
@@ -467,6 +467,11 @@ internal sealed class MainForm : Form
         var wtop = Path.Combine(AppContext.BaseDirectory, "wtop.exe");
         if (!File.Exists(wtop))
         {
+            // R3：GUI 发起但启动程序失败 → 明确结束原因（同一用户动作一条逻辑请求）。
+            var failSid = Diag.NewSessionId();
+            Diag.Event(failSid, 0, DiagEvent.Requested, new DiagFields { Target = p.Name, Source = "gui", Phase = "initiated", CommandKind = "unknown", Mode = "conpty", Route = "unknown", Trusted = false });
+            Diag.Event(failSid, 0, DiagEvent.SessionEnded, new DiagFields { Action = "stop", Reason = "gui-start-failed", Source = "gui" });
+            try { Diag.Flush(500); } catch { }
             MessageBox.Show(this, I18n.T("gui.warn.noWtop", wtop), I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
@@ -474,8 +479,9 @@ internal sealed class MainForm : Form
         // 一次用户连接 = 一个 sessionId：GUI 生成并写 Requested，然后随 --session-id 传给 wtop.exe，
         // 同一 sessionId 串起 GUI / CLI / 子进程的诊断事件（docs/01）。
         var sid = Diag.NewSessionId();
-        Diag.Event(sid, 0, DiagEvent.Requested, new DiagFields { Target = p.Name, Source = "user", CommandKind = "unknown", Mode = "conpty", Route = "unknown", Trusted = false });
-        ConnectLog($"session={sid} connect profile={p.Name}");
+        // R3：GUI 记录“发起”（source=gui/phase=initiated）；CLI 收到同一 session 时记录“接收”（received）。
+        Diag.Event(sid, 0, DiagEvent.Requested, new DiagFields { Target = p.Name, Source = "gui", Phase = "initiated", CommandKind = "unknown", Mode = "conpty", Route = "unknown", Trusted = false });
+        ConnectLog($"session={sid} connect");
 
         var title = $"wtop - {p.Name}";
         try
@@ -510,6 +516,8 @@ internal sealed class MainForm : Form
             catch (Exception ex2)
             {
                 ConnectLog($"direct wtop failed: {Diag.ErrorSummary(ex2)}");
+                Diag.Event(sid, 0, DiagEvent.SessionEnded, new DiagFields { Action = "stop", Reason = "gui-start-failed", Source = "gui" });
+                try { Diag.Flush(500); } catch { }
                 MessageBox.Show(this, I18n.T("gui.connectFailed", Diag.ErrorSummary(ex2)), I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }

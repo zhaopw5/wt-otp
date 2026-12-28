@@ -271,7 +271,7 @@ try {
     Check (@($ev | Where-Object { $_.event -eq 'ChildStarted' }).Count -eq 1) '正例：ChildStarted 恰 1 次'
     $ar = @($ev | Where-Object { $_.event -eq 'AuthRequested' })
     $ad = @($ev | Where-Object { $_.event -eq 'AuthDeliveryResult' })
-    Check ($ar.Count -eq 2 -and @($ad | Where-Object { $_.action -eq 'delivered' }).Count -eq 2) '正例：AuthRequested=2（password+otp）且 2 次 delivered' ("AR=$($ar.Count) AD=$($ad.Count)")
+    Check ($ar.Count -eq 2 -and @($ad | Where-Object { $_.action -eq 'written' }).Count -eq 2) '正例：AuthRequested=2（password+otp，phase=queued）且 2 次 AuthDeliveryResult action=written（本地完整写入）' ("AR=$($ar.Count) AD=$($ad.Count)")
     $evo = @($ev | Where-Object { $_.event -eq 'EvidenceObserved' })
     Check ($evo.Count -ge 1 -and $evo[0].source -eq 'terminal' -and $evo[0].trusted -eq $false) '正例：进入会话的证据标 source=terminal / trusted=false（终端文字线索，不是可信目标确认）' ("n=$($evo.Count)")
     Check (@($ev | Where-Object { $_.event -eq 'TargetConfirmed' }).Count -eq 0) '正例：没有伪造 TargetConfirmed（01/R1 无可信来源）'

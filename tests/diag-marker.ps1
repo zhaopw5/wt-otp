@@ -5,9 +5,10 @@
        → 扫 logs\（wtop.log、diag\*.jsonl 等）不得出现该标记。
        同时作为 R2 的负对照：即使环境里设了已删除的 WTOP_TEST_FORCE_INTERACTIVE=1，wtop run 仍是 OneShot
        （无 AuthRequested / 无 AuthDeliveryResult：不代填），证明正式入口不再有强制交互覆盖。
-    B. 事件时间线：一次打开 → 断开（exit 255）→ OneShot 停止：每个 attempt 恰好一条 Decision，
-       顺序 ChildExited → PumpEnded → CleanupDone → Decision → SessionEnded；没有 TargetConfirmed；
-       证据标 source=terminal/trusted=false。
+    B. 事件时间线（R3）：一次打开 → 断开（exit 255）→ OneShot 停止：每个 attempt 恰好一条 Decision；
+       关键事实顺序 ChildStarted → ChildExited → CleanupDone → Decision → SessionEnded；PumpEnded 按泵/阶段拆分
+       （end=eof|read-failed|closed|not-observed；join=joined|timeout，timeout 只表示未确认）；没有 TargetConfirmed；
+       证据标 source=terminal/trusted=false（交互正例见 r2-command）。
     C. 日志目录不可写（logs 是文件 → 建不了目录）→ 终端仍正常运行，退出码不变、不崩。
   说明：
     · 本脚本作为独立进程运行：pwsh -NoProfile -File .\tests\diag-marker.ps1
@@ -198,9 +199,18 @@ exit 255
     Check ($evB.Count -gt 0 -and (@($evB | ForEach-Object { $_.attempt } | Sort-Object -Unique) -join ',') -eq '0,1') 'B 诊断里有 attempt 0（会话级）与 attempt 1（唯一一次启动）' ("attempts=" + ((@($evB | ForEach-Object { $_.attempt } | Sort-Object -Unique)) -join ','))
     $ea = @($evB | Where-Object { $_.attempt -eq 1 -and $_.event -eq 'Decision' })
     Check ($ea.Count -eq 1) 'B attempt 1 恰好一条 Decision' ("count=" + $ea.Count)
-    $seq = @($evB | Where-Object { $_.attempt -eq 1 -and $_.event -in 'ChildExited', 'PumpEnded', 'CleanupDone', 'Decision', 'SessionEnded' } | ForEach-Object { $_.event })
-    $exp = 'ChildExited>PumpEnded>CleanupDone>Decision>SessionEnded'
-    Check (($seq -join '>') -eq $exp) "B attempt 1 事实顺序：$exp" ($seq -join '>')
+    $seq = @($evB | Where-Object { $_.attempt -eq 1 -and $_.event -in 'ChildStarted', 'ChildExited', 'CleanupDone', 'Decision', 'SessionEnded' } | ForEach-Object { $_.event })
+    $exp = 'ChildStarted>ChildExited>CleanupDone>Decision>SessionEnded'
+    Check (($seq -join '>') -eq $exp) "B attempt 1 关键事实顺序（R3）：$exp" ($seq -join '>')
+    $pe = @($evB | Where-Object { $_.attempt -eq 1 -and $_.event -eq 'PumpEnded' })
+    $badPe = @($pe | Where-Object { $_.pump -notin 'output', 'input' -or $_.phase -notin 'end', 'join' -or $_.action -notin 'eof', 'read-failed', 'closed', 'joined', 'timeout', 'not-observed' })
+    Check ($pe.Count -ge 2 -and $badPe.Count -eq 0) 'B PumpEnded 按泵/阶段拆分（R3）：pump=output|input、phase=end|join、action 为观察结果；不再是合并的 drained/timeout' ("n=$($pe.Count) bad=$($badPe.Count)")
+    Check (@($pe | Where-Object { $_.pump -eq 'output' -and $_.phase -eq 'join' }).Count -eq 1 -and @($pe | Where-Object { $_.pump -eq 'input' -and $_.phase -eq 'join' }).Count -eq 1) 'B 两个泵各有 1 条 join 观察（joined=时限内确认；timeout=未确认，不冒充结束）'
+    Check (@($pe | Where-Object { $_.phase -eq 'end' -and $_.action -notin 'eof', 'read-failed', 'closed', 'not-observed' }).Count -eq 0) 'B 通道 end 只记实际观察到的 eof/read-failed/closed 或未观察（not-observed），没有伪造的成功结束' ''
+    $cleanupIdx = ($evB | Where-Object { $_.attempt -eq 1 -and $_.event -eq 'CleanupDone' } | ForEach-Object { $_.elapsedMs })
+    $decIdx = ($evB | Where-Object { $_.attempt -eq 1 -and $_.event -eq 'Decision' } | ForEach-Object { $_.elapsedMs })
+    $endIdx = ($evB | Where-Object { $_.attempt -eq 1 -and $_.event -eq 'SessionEnded' } | ForEach-Object { $_.elapsedMs })
+    Check (($cleanupIdx -le $decIdx) -and ($decIdx -le $endIdx)) 'B CleanupDone ≤ Decision ≤ SessionEnded（elapsedMs 用检测点 atMs 记）' ("cleanup=$cleanupIdx decision=$decIdx end=$endIdx")
     $d1 = @($evB | Where-Object { $_.attempt -eq 1 -and $_.event -eq 'Decision' })[0]
     Check ($d1.action -eq 'stop' -and $d1.reason -eq 'one-shot-mode') 'B attempt1：Decision=stop / reason=one-shot-mode（wtop run 是 OneShot：只跑一次、不自动重试）' ("$($d1.action)/$($d1.reason)")
     Check (@($evB | Where-Object { $_.event -eq 'RetryScheduled' }).Count -eq 0) 'B 没有 RetryScheduled（OneShot 不重试）'

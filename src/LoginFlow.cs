@@ -517,14 +517,25 @@ internal sealed class InjectionGate
         }
     }
 
-    /// <summary>在锁内复查状态（未取消 + flow 仍允许填充）后执行写入动作。返回是否真的写了。</summary>
-    public bool TryWrite(LoginFlow flow, Action write)
+    /// <summary>
+    /// 在锁内复查状态（未取消 + flow 仍允许填充）后执行写入动作（R3：返回明确写结果）。
+    /// 取消/停止 → Cancelled；flow 不再允许 → NotStarted（两者都未调用写入）；否则原样返回写入结果。
+    /// </summary>
+    public WriteResult TryWrite(LoginFlow flow, Func<WriteResult> write)
     {
         lock (_gate)
         {
-            if (_cancelled || Token.IsCancellationRequested || !flow.CanAutoFill) return false;
-            write();
-            return true;
+            if (_cancelled || Token.IsCancellationRequested) return WriteResult.Cancelled;
+            if (!flow.CanAutoFill) return WriteResult.NotStarted;
+            var r = write();
+            // R3：短写/失败/未知 → 在同一把锁里立刻关闭后续自动写入（禁止对同一份内容重发；
+            // 也防止并发排队的下一个请求在“记录失败”与“取消”之间抢写）。
+            if (r.Status is WriteStatus.ShortWrite or WriteStatus.Failed or WriteStatus.Unknown)
+            {
+                _cancelled = true;
+                try { _cts.Cancel(); } catch { }
+            }
+            return r;
         }
     }
 }

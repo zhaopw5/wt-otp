@@ -109,5 +109,8 @@
   "stop.authUnknown": "已停止 · 认证结果未确认，本次连接仅支持手动重试",
   "stop.rolling": "已停止 · 已达滚动上限（{2} 分钟内已用 {0}/{1} 次额外启动）",
   "stop.auth": "认证未通过，请检查当前登录步骤。",
-  "stop.retryHint": "；手动重试：重新运行 wtop ssh {0}"
+  "stop.retryHint": "；手动重试：重新运行 wtop ssh {0}",
+  "gui.err.copyFailed": "复制失败（{0}）",
+  "gui.err.openInstallFailed": "打开安装目录失败（{0}）",
+  "gui.err.openLogsFailed": "打开日志目录失败（{0}）"
 }

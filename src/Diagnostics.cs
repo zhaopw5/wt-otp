@@ -73,6 +73,7 @@ public static class Diag
     private static int _workerStarted;
     private static int _maintDone;
     private static readonly ConcurrentDictionary<string, long> SessionStart = new();
+    private static readonly ConcurrentDictionary<string, int> ActiveSessions = new();
 
     /// <summary>测试用：暂停 writer 线程（验证「队列满 → 丢弃并计数」）。生产代码不设置。</summary>
     internal static volatile bool WorkerPausedForTest;
@@ -85,6 +86,34 @@ public static class Diag
     public static string NewSessionId() => "s-" + Guid.NewGuid().ToString("N")[..8];
 
     public static bool IsValidSessionId(string? s) => !string.IsNullOrEmpty(s) && SessionRe.IsMatch(s!);
+
+    /// <summary>会话内单调时钟（毫秒，自该 session 首个事件起）。只在本进程内有意义；跨进程用 tsUtc。</summary>
+    internal static long ElapsedMs(string sessionId)
+    {
+        var now = Stopwatch.GetTimestamp();
+        var start = SessionStart.GetOrAdd(sessionId, now);
+        return (long)((now - start) * 1000.0 / Stopwatch.Frequency);
+    }
+
+    /// <summary>登记活动会话（清理维护跳过它）。返回的 scope 在 Dispose 时注销并做一次有界 Flush。</summary>
+    public static IDisposable TrackSession(string sessionId)
+    {
+        if (IsValidSessionId(sessionId)) ActiveSessions[sessionId] = 1;
+        return new SessionScope(sessionId);
+    }
+
+    private sealed class SessionScope : IDisposable
+    {
+        private readonly string _sid;
+        private int _done;
+        public SessionScope(string sid) { _sid = sid; }
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _done, 1) != 0) return;
+            try { ActiveSessions.TryRemove(_sid, out _); } catch { }
+            try { Flush(1500); } catch { }
+        }
+    }
 
     /// <summary>把字符串值限制成短枚举 token；带空格/中文/路径/引号等一律变成 "invalid"（防自由文本混入）。</summary>
     public static string Sanitize(string? v)
@@ -124,8 +153,11 @@ public static class Diag
         catch { return 0; }
     }
 
-    /// <summary>记一个诊断事件。sessionId 无效/未启用/队列满时静默丢弃（满则计数，带在下一个事件上）。</summary>
-    public static void Event(string? sessionId, int attempt, DiagEvent ev, DiagFields? f = null)
+    /// <summary>
+    /// 记一个诊断事件。sessionId 无效/未启用/队列满时静默丢弃（满则计数，带在下一个事件上）。
+    /// atMs（R3）：事件实际发生时的会话内时间（毫秒）。写盘延迟不改变 elapsedMs；tsUtc 由同一差值回推。
+    /// </summary>
+    public static void Event(string? sessionId, int attempt, DiagEvent ev, DiagFields? f = null, long? atMs = null)
     {
         if (!Enabled || !IsValidSessionId(sessionId)) return;
         try
@@ -133,11 +165,14 @@ public static class Diag
             var sid = sessionId!;
             var now = Stopwatch.GetTimestamp();
             var start = SessionStart.GetOrAdd(sid, now);
-            var elapsedMs = (long)((now - start) * 1000.0 / Stopwatch.Frequency);
+            var nowElapsed = (long)((now - start) * 1000.0 / Stopwatch.Frequency);
+            var elapsedMs = atMs.HasValue ? Math.Max(0, atMs.Value) : nowElapsed;
+            var wall = DateTimeOffset.UtcNow;
+            if (atMs.HasValue) wall = wall.AddMilliseconds(atMs.Value - nowElapsed);
 
             var d = new Dictionary<string, object?>();
             d["schema"] = SchemaVersion;
-            d["tsUtc"] = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+            d["tsUtc"] = wall.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
             d["elapsedMs"] = elapsedMs;
             d["sessionId"] = sid;
             d["attempt"] = attempt;
@@ -199,9 +234,10 @@ public static class Diag
     private static void EnsureWorker()
     {
         if (Interlocked.Exchange(ref _workerStarted, 1) != 0) return;
-        try { MaintenanceOnce(); } catch { }
         var t = new Thread(() =>
         {
+            // R3：目录维护移出调用线程（首次事件只入队；慢磁盘/维护不拖终端关键路径）。
+            try { MaintenanceOnce(); } catch { }
             while (true)
             {
                 try
@@ -251,31 +287,86 @@ public static class Diag
     private static void MaintenanceOnce()
     {
         if (Interlocked.Exchange(ref _maintDone, 1) != 0) return;
-        try
-        {
-            if (!Directory.Exists(Dir)) return;
-            var files = Directory.GetFiles(Dir);
-            var cutoff = DateTime.UtcNow - Retention;
-            // 1) 超过留存期的删掉
-            foreach (var f in files)
-            {
-                try { if (File.GetLastWriteTimeUtc(f) < cutoff) File.Delete(f); } catch { }
-            }
-            // 2) 只留最近 MaxSessions 个会话（每个会话的所有分片算一组）
-            files = Directory.GetFiles(Dir);
-            var groups = files.GroupBy(f => SessionOf(Path.GetFileName(f)))
-                              .OrderByDescending(g => g.Max(x => File.GetLastWriteTimeUtc(x)))
-                              .ToList();
-            foreach (var g in groups.Skip(MaxSessions))
-                foreach (var f in g)
-                    try { File.Delete(f); } catch { }
-        }
+        try { Maintain(Dir, DateTime.UtcNow, new HashSet<string>(ActiveSessions.Keys, StringComparer.Ordinal), MaxSessions, Retention); }
         catch { }
     }
 
-    private static string SessionOf(string fileName)
+    /// <summary>只允许本产品可证明归属的诊断文件及滚动分片：sessionId（4–32 位小写字母数字连字符）+ .jsonl + 可选 .1/.2。</summary>
+    internal static readonly Regex DiagFileRe = new(@"^[a-z0-9][a-z0-9-]{3,31}\.jsonl(\.[12])?$", RegexOptions.Compiled);
+
+    /// <summary>
+    /// R3 维护（测试可直接调用，针对临时目录）：
+    ///   · 只看严格匹配 DiagFileRe 的普通文件；无关文件、同名前缀、未知后缀、目录、重解析点一律不碰；
+    ///   · 跳过活动会话（进程内 active 集合，或组内任何分片最近 2 分钟仍有写入）；
+    ///   · 超过留存期（默认 7 天）的归属文件删除；按“会话组”保留最近 maxSessions 组，多出的整组删除；
+    ///   · 活动会话永远跳过（也不占 maxSessions 名额）。
+    /// 返回删除的文件数。
+    /// </summary>
+    internal static int Maintain(string dir, DateTime nowUtc, ISet<string>? active, int maxSessions = MaxSessions, TimeSpan? retention = null)
     {
-        int i = fileName.IndexOf(".jsonl", StringComparison.Ordinal);
-        return i > 0 ? fileName[..i] : fileName;
+        int deleted = 0;
+        try
+        {
+            if (!Directory.Exists(dir)) return 0;
+            var cutoff = nowUtc - (retention ?? Retention);
+            var recent = nowUtc - TimeSpan.FromMinutes(2);
+            var groups = new Dictionary<string, List<(string Path, DateTime Mtime)>>(StringComparer.Ordinal);
+            foreach (var f in Directory.EnumerateFiles(dir))
+            {
+                var name = Path.GetFileName(f);
+                if (!DiagFileRe.IsMatch(name)) continue;
+                try
+                {
+                    var attrs = File.GetAttributes(f);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0) continue;
+                    if ((attrs & FileAttributes.Directory) != 0) continue;
+                    var mt = File.GetLastWriteTimeUtc(f);
+                    int idx = name.IndexOf(".jsonl", StringComparison.Ordinal);
+                    var sid = idx > 0 ? name[..idx] : name;
+                    if (!groups.TryGetValue(sid, out var list)) { list = new List<(string, DateTime)>(); groups[sid] = list; }
+                    list.Add((f, mt));
+                }
+                catch { /* 单项读不了就跳过，不当作空文件/空目录 */ }
+            }
+            bool IsActive(string sid, List<(string Path, DateTime Mtime)> files)
+            {
+                if (active is not null && active.Contains(sid)) return true;
+                foreach (var x in files) if (x.Mtime >= recent) return true;
+                return false;
+            }
+
+            // 1) 超过留存期
+            foreach (var kv in groups)
+            {
+                if (IsActive(kv.Key, kv.Value)) continue;
+                foreach (var x in kv.Value)
+                {
+                    if (x.Mtime >= cutoff) continue;
+                    try { File.Delete(x.Path); deleted++; } catch { }
+                }
+            }
+
+            // 2) 只留最近 maxSessions 组（活动会话的组永远保留、不占名额）
+            var remaining = new List<(string Sid, List<(string Path, DateTime Mtime)> Files, DateTime Newest)>();
+            foreach (var kv in groups)
+            {
+                var alive = kv.Value.Where(x => File.Exists(x.Path)).ToList();
+                if (alive.Count == 0) continue;
+                remaining.Add((kv.Key, alive, alive.Max(x => x.Mtime)));
+            }
+            remaining.Sort((a, b) => b.Newest.CompareTo(a.Newest));
+            int kept = 0;
+            foreach (var g in remaining)
+            {
+                if (IsActive(g.Sid, g.Files)) continue;
+                if (kept < maxSessions) { kept++; continue; }
+                foreach (var x in g.Files)
+                {
+                    try { File.Delete(x.Path); deleted++; } catch { }
+                }
+            }
+        }
+        catch { }
+        return deleted;
     }
 }
