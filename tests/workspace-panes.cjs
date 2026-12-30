@@ -62,6 +62,12 @@ async function check(browser) {
 
   await load('zh');
   await open('a', 'alpha');
+  assert(await page.evaluate(() => {
+    const nav = document.querySelector('nav'), bar = document.querySelector('.bar');
+    return nav.offsetHeight <= 34 && bar.offsetHeight <= 28 &&
+      [...document.querySelectorAll('nav button, .bar button')].every(el =>
+        el.clientHeight >= 24 && el.scrollHeight <= el.clientHeight);
+  }), 'compact headers must keep controls usable');
   await open('b', 'beta');
   await click('#tabs .tab:first-child button:first-child');
   await click('#splitX');
@@ -70,6 +76,7 @@ async function check(browser) {
   await click('#picker [data-tab=b]');
   await flush();
   assert.equal((await messages('connect')).length, 0);
+  assert.equal((await pane('a').locator('.paneHead').boundingBox()).height, 24);
   const original = await rect('a');
   assert(Math.abs(original.width - (await rect('b')).width) <= 1);
   await drag('.divider.x', -82, 0);
@@ -174,6 +181,15 @@ async function check(browser) {
   assert.equal(await page.locator('.xterm').count(), 0);
   assert.equal((await messages('fullscreen')).at(-1).enabled, false);
   assert.equal(await page.locator('#desk').isVisible(), true);
+  for (let i = 0; i < 6; i++) await open('long' + i, 'long-profile-name-' + i);
+  await page.setViewportSize({width: 760, height: 480});
+  await flush();
+  const strip = await page.locator('#tabs').boundingBox();
+  const selected = await page.locator('#tabs .selected').boundingBox();
+  assert(selected.x >= strip.x && selected.x + selected.width <= strip.x + strip.width + 1,
+    'the selected tab must stay visible after the window shrinks');
+  await click('#tabs .selected button:last-child');
+  assert.equal((await messages('close')).at(-1).id, 'long5');
   assert.deepEqual(errors, []);
   console.log('PASS offline tabs, nested splits, resizing, input isolation, hidden output, full screen, retry, detach and cleanup');
 }

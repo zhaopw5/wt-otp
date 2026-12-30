@@ -130,7 +130,10 @@ function drawTabs() {
     close.title = label('close') + ' · ' + caption;
     close.setAttribute('aria-label', close.title);
   }
-  $('#tabs .selected')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  revealTab();
+}
+function revealTab() {
+  tabs.get(active)?.strip.scrollIntoView({block: 'nearest', inline: 'nearest'});
 }
 function render() {
   drawList();
@@ -357,6 +360,7 @@ document.addEventListener('keydown', e => {
   }
 }, true);
 window.addEventListener('blur', finishDrag);
+new ResizeObserver(revealTab).observe($('#tabs'));
 new ResizeObserver(scheduleLayout).observe($('#panes'));
 web.addEventListener('message', receive);
 post('ready');
