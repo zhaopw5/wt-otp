@@ -35,6 +35,8 @@ internal sealed class ProfileDialog : Form
     private readonly Label _lblPassword = new();
     private readonly CheckBox _advanced = new();
     private readonly CheckBox _keepAlive = new() { AutoSize = true };
+    private readonly CheckBox _reconnect = new() { AutoSize = true };
+    private readonly TextBox _tmux = new();
     private readonly Label _lblPatterns = new();
     private readonly Label _lblPwPatterns = new();
     private readonly Label _lblCode = new();
@@ -128,6 +130,10 @@ internal sealed class ProfileDialog : Form
         int firstAdvancedRow = row;
 
         AddRow(new Label { Text = I18n.T("gui.dlg.connection") }, _keepAlive);
+        _reconnect.Text = I18n.T("gui.dlg.reconnectCheck");
+        AddRow(new Label { Text = I18n.T("gui.dlg.reconnect") }, _reconnect);
+        _tmux.PlaceholderText = I18n.T("gui.dlg.tmuxHint");
+        AddRow(new Label { Text = I18n.T("gui.dlg.tmux") }, _tmux);
         _txtCommand.TextChanged += (_, _) => UpdateKeepAlive();
         UpdateKeepAlive();
 
@@ -213,6 +219,8 @@ internal sealed class ProfileDialog : Form
         {
             LoadExisting(existing);
             _keepAlive.Checked = _keepAlive.Enabled && existing.DesktopKeepAlive;
+            _reconnect.Checked = existing.DesktopReconnect;
+            _tmux.Text = existing.DesktopTmuxSession ?? "";
         }
 
         ApplyTexts();
@@ -222,6 +230,7 @@ internal sealed class ProfileDialog : Form
     private void UpdateKeepAlive()
     {
         var command = SshCommandLine.TryParse(_txtCommand.Text);
+        _reconnect.Enabled = _tmux.Enabled = WorkspaceProtocol.IsSsh(command);
         _keepAlive.Enabled = WorkspaceProtocol.CanSetKeepAlive(command);
         _keepAlive.Text = I18n.T(!_keepAlive.Enabled && WorkspaceProtocol.IsSsh(command)
             ? "gui.dlg.keepAliveCommand" : "gui.dlg.keepAlive");
@@ -430,6 +439,13 @@ internal sealed class ProfileDialog : Form
             return;
         }
 
+        string? session = _tmux.Enabled ? NullIfBlank(_tmux.Text) : null;
+        if (session != null && !WorkspaceProtocol.ValidSessionName(session))
+        {
+            Warn(I18n.T("gui.err.tmux"));
+            return;
+        }
+
         var secretText = CurrentSecret();
         byte[] key;
         try
@@ -467,6 +483,8 @@ internal sealed class ProfileDialog : Form
             Algorithm = algorithm,
             Command = _existing?.Command is null && command == _existing?.BuildDefaultCommand() ? null : command,
             DesktopKeepAlive = _keepAlive.Enabled && _keepAlive.Checked,
+            DesktopReconnect = _reconnect.Enabled && _reconnect.Checked,
+            DesktopTmuxSession = session,
             Host = command is null ? null : _existing?.Host,
             User = command is null ? null : _existing?.User,
             Patterns = SplitList(_txtPatterns.Text),

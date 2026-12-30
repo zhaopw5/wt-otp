@@ -158,7 +158,7 @@ function render() {
   $('.bar .dot').className = 'dot ' + tab.state;
   const manual = tab.mode === 'manual' && tab.state === 'running';
   text('#state', label(manual ? 'manual' : tab.state));
-  $('#paste').disabled = tab.ended || tab.state === 'checking';
+  $('#paste').disabled = !acceptsInput(tab);
   text('#disconnect span', label(tab.ended ? 'close' : 'disconnect'));
   $('#disconnect').title = label(tab.ended ? 'close' : 'disconnect') + ' · ' + tab.name;
   $('.exit').hidden = !tab.ended;
@@ -190,8 +190,12 @@ function copy() {
   if (selection.length > 65536) { notice('tooLarge'); return; }
   post('copy', {data: selection});
 }
+function acceptsInput(tab) {
+  return tab && !tab.ended && !tab.term.options.disableStdin;
+}
 function paste() {
-  if (active && !tabs.get(active).ended) post('paste', {id: active});
+  const tab = tabs.get(active);
+  if (acceptsInput(tab)) post('paste', {id: active, generation: tab.generation});
 }
 function openTab(m) {
   if (tabs.has(m.id)) return;
@@ -217,7 +221,11 @@ function openTab(m) {
   term.parser.registerOscHandler(52, () => true);
   term.parser.registerOscHandler(8, () => true);
   term.onData(data => {
-    if (data && !tab.ended) post('input', {id: m.id, data});
+    if (data && acceptsInput(tab)) {
+      const message = {id: m.id, data};
+      if (tab.generation) message.generation = tab.generation;
+      post('input', message);
+    }
   });
   term.attachCustomKeyEventHandler(event => {
     if (!event.ctrlKey || !event.shiftKey || !['KeyC','KeyV'].includes(event.code)) return true;
@@ -239,8 +247,23 @@ function receive({data: m}) {
         Uint8Array.from(atob(m.data), c => c.charCodeAt(0)), () => post('ack', {id:m.id}));
       return;
     case 'paste':
-      if (active === m.id && !tab.ended) { tab.term.focus(); tab.term.paste(m.data); }
+      if (active === m.id && acceptsInput(tab) && (m.generation || 0) === (tab.generation || 0)) {
+        tab.term.focus();
+        tab.term.paste(m.data);
+      }
       return;
+    case 'retrying':
+      tab.term.options.disableStdin = true;
+      tab.state = 'retrying';
+      tab.retry = m;
+      break;
+    case 'restarting':
+      tab.visible = false;
+      tab.state = 'starting';
+      // Reset parser, alternate screen and input modes before the next client can send data.
+      tab.term.reset();
+      tab.term.options.disableStdin = true;
+      break;
     case 'checking':
       tab.state = 'checking';
       tab.term.options.disableStdin = true;
@@ -250,13 +273,15 @@ function receive({data: m}) {
       describePane(tab);
       return;
     case 'running':
+      tab.generation = m.generation || 0;
+      tab.term.options.disableStdin = false;
       tab.mode = m.mode;
       tab.state = 'running';
       break;
     case 'exit':
       tab.ended = true;
       tab.term.options.disableStdin = true;
-      tab.state = m.code === 0 && !m.reason ? 'ended' : 'failed';
+      tab.state = (m.code === 0 && !m.reason) || m.reason === 'retryCancelled' ? 'ended' : 'failed';
       tab.reason = m.reason;
       tab.code = m.code;
       tab.hint = m.hint;

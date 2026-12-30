@@ -13,7 +13,11 @@ internal sealed class TabSession(string name, string directory, Action<object> s
     private readonly SemaphoreSlim _credits = new(16, 16);
     private readonly Channel<byte[]> _input = Channel.CreateBounded<byte[]>(128);
     private byte[]? _pendingResize;
+    private string? _trace;
     private bool _inputClosed;
+    private int _cols, _rows;
+    public int Generation { get; private set; }
+    public bool Retrying { get; private set; }
     private string _reason = "";
     private bool _started, _visible;
     private TerminalHint _hint, _errorHint;
@@ -27,9 +31,12 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             Target = Name, Source = "gui", Phase = "initiated", CommandKind = "unknown",
             Mode = "conpty", Route = "unknown", Trusted = false });
         int exit = -1;
+        _cols = columns;
+        _rows = rows;
         try
         {
             _worker.StartInfo = WorkspaceProtocol.StartInfo(directory, Id, Name, columns, rows);
+            _trace = WorkspaceProtocol.TraceFile(_worker.StartInfo.Environment[WorkspaceProtocol.TraceToken]!);
             if (!_worker.Start()) throw new InvalidOperationException();
             _started = true;
             Task writer = WriteAsync(_worker.StandardInput.BaseStream);
@@ -63,11 +70,35 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             _stop.Dispose();
             Diag.ReleaseSessionClock(Id);
             finished(Id);
-            string report = $"version={typeof(WorkspaceProtocol).Assembly.GetName().Version} session={Id} exit={exit} mode={_mode} receivedBytes={_received} visibleText={_visible} extraStderr={_unexpectedError} hint={_hint} localCheck={_check} worker={(_reason.Length > 0 ? _reason : "started")}";
+            string report = $"version={typeof(WorkspaceProtocol).Assembly.GetName().Version} session={Id} exit={exit} retries={Generation} mode={_mode} receivedBytes={_received} visibleText={_visible} extraStderr={_unexpectedError} hint={_hint} localCheck={_check} worker={(_reason.Length > 0 ? _reason : "started")}";
             if (exit != 0) Log.Info("gui", report);
             send(new { type = "exit", id = Id, code = exit, reason = _reason,
                 hint = _hint.ToString(), check = _check, report });
         }
+    }
+
+    // A forced worker exit skips its finally block. On a sharing violation
+    // finish cleanup even if the form's message loop has already stopped.
+    private void RemoveTrace()
+    {
+        if (_trace is not { } path || !File.Exists(path)) return;
+        try { File.Delete(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            new Thread(() =>
+            {
+                Thread.Sleep(300);
+                try { File.Delete(path); }
+                catch (Exception e) { Log.Warn("gui", "trace cleanup: " + Diag.ErrorSummary(e)); }
+            }) { Name = "wtop-cleanup" }.Start();
+        }
+    }
+
+    public void CancelRetry()
+    {
+        if (!Retrying) return;
+        _reason = "retryCancelled";
+        Stop();
     }
 
     public void Enqueue(byte[] frame)
@@ -78,6 +109,8 @@ internal sealed class TabSession(string name, string directory, Action<object> s
 
     public void Resize(int cols, int rows)
     {
+        _cols = cols;
+        _rows = rows;
         if (_inputClosed || _stop.IsCancellationRequested) return;
         // One wake-up per burst, even if the worker is blocked. A full input queue
         // already wakes the writer, which also checks the size when it drains.
@@ -102,10 +135,12 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             {
                 _worker.Kill();
                 Diag.Event(Id, 0, DiagEvent.SessionEnded, new DiagFields {
-                    Action = "stop", Source = "gui", Reason = _reason == "" ? "tab-closed" : "pipe-failed" });
+                    Action = "stop", Source = "gui", Reason = _reason switch {
+                        "retryCancelled" => "user-cancelled", "" => "tab-closed", _ => "pipe-failed" } });
             }
         }
         catch (Exception ex) { Log.Error("gui", "worker stop failed: " + Diag.ErrorSummary(ex)); }
+        finally { RemoveTrace(); }
     }
 
     private void FailPipe()
@@ -160,13 +195,39 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             {
                 switch (line)
                 {
+                    case WorkspaceProtocol.Pause:
+                        _inputClosed = true;
+                        Interlocked.Exchange(ref _pendingResize, null);
+                        await _input.Writer.WriteAsync(WorkspaceProtocol.EndAttempt(), _stop.Token);
+                        break;
+                    case string value when value.StartsWith(WorkspaceProtocol.RetryPrefix, StringComparison.Ordinal):
+                        var parts = value[WorkspaceProtocol.RetryPrefix.Length..].Split(':');
+                        if (!_inputClosed || parts.Length != 3 || !int.TryParse(parts[0], out int wait) ||
+                            wait is < 1 or > 35000 || !int.TryParse(parts[1], out int next) ||
+                            !int.TryParse(parts[2], out int limit) || next < 1 || next > limit || limit > 5)
+                        { FailPipe(); return; }
+                        Retrying = true;
+                        send(new { type = "retrying", id = Id, wait, next, limit });
+                        await Task.Delay(wait, _stop.Token);
+                        send(new { type = "restarting", id = Id });
+                        await _input.Writer.WriteAsync(WorkspaceProtocol.Resize(_cols, _rows), _stop.Token);
+                        break;
                     case WorkspaceProtocol.InputClosed:
                         _inputClosed = true;
                         _input.Writer.TryComplete();
                         break;
                     case WorkspaceProtocol.Automatic: _mode = "automatic"; break;
                     case WorkspaceProtocol.Manual: _mode = "manual"; break;
-                    case WorkspaceProtocol.Ready: send(new { type = "running", id = Id, mode = _mode }); break;
+                    case WorkspaceProtocol.Ready:
+                        if (Retrying)
+                        {
+                            Generation++;
+                            _visible = _inputClosed = Retrying = false;
+                            _hint = _errorHint = TerminalHint.None;
+                            Resize(_cols, _rows);
+                        }
+                        send(new { type = "running", id = Id, mode = _mode, generation = Generation });
+                        break;
                     case WorkspaceProtocol.Visible:
                         _visible = true;
                         send(new { type = "visible", id = Id });
@@ -176,6 +237,10 @@ internal sealed class TabSession(string name, string directory, Action<object> s
                             && Enum.IsDefined(hint)) _hint = hint;
                         break;
                     case WorkspaceProtocol.Refused: _reason = "unsupported"; break;
+                    case WorkspaceProtocol.RecoveryRefused: _reason = "recoveryRefused"; break;
+                    case WorkspaceProtocol.PoolRefused: _reason = "fixedHost"; break;
+                    case WorkspaceProtocol.Changed: _reason = "settingsChanged"; break;
+                    case WorkspaceProtocol.Limit: _reason = "retryLimit"; break;
                     case "wtop:client-missing": _reason = "missingClient"; break;
                     case "wtop:worker-start-failed": _reason = "startFailed"; break;
                     default:
@@ -188,6 +253,7 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             }
         }
         catch (OperationCanceledException) { }
+        catch (ChannelClosedException) { }
         catch (IOException) { FailPipe(); }
     }
 }

@@ -41,6 +41,29 @@ if (args.FirstOrDefault() == WorkspaceProtocol.Verb)
         return 255;
     }
     using var input = Console.OpenStandardInput();
+    if (args[2] is "recover" or "cancel")
+    {
+        var token = Environment.GetEnvironmentVariable(WorkspaceProtocol.TraceToken)!;
+        if (args[2] == "cancel")
+        {
+            File.WriteAllText(WorkspaceProtocol.TraceFile(token), "test");
+            File.WriteAllText("cancel.token", token);
+        }
+        Console.Error.WriteLine(WorkspaceProtocol.Pause);
+        while (WorkspaceProtocol.Read(input, true) is not (null, 0, 0)) { }
+        int wait = args[2] == "cancel" ? 30000 : 300;
+        Console.Error.WriteLine($"{WorkspaceProtocol.RetryPrefix}{wait}:1:5");
+        if (WorkspaceProtocol.Read(input) != (null, 132, 40)) return 93;
+        Console.Error.WriteLine(WorkspaceProtocol.Automatic);
+        Console.Error.WriteLine(WorkspaceProtocol.Ready);
+        while (true)
+        {
+            var frame = WorkspaceProtocol.Read(input);
+            if (frame.Data == null) continue;
+            Console.Write(Encoding.UTF8.GetString(frame.Data));
+            return 0;
+        }
+    }
     if (args[2] == "slow")
     {
         // Let a burst accumulate before reading. The latest resize and all
@@ -131,6 +154,7 @@ try
     Reject<InvalidDataException>(() => WorkspaceProtocol.Read(new MemoryStream(new byte[8])));
     Reject<ArgumentOutOfRangeException>(() => WorkspaceProtocol.Resize(513, 10));
     Reject<ArgumentOutOfRangeException>(() => WorkspaceProtocol.Input(new byte[65537]));
+    RecoveryChecks.Run(home, Check);
 
     foreach (var file in new[]{"WorkspaceChecks.dll","WorkspaceChecks.runtimeconfig.json","WorkspaceChecks.deps.json","wtop.dll"})
         File.Copy(Path.Combine(AppContext.BaseDirectory, file), Path.Combine(home, file));
@@ -152,6 +176,33 @@ try
             Check(tab.Exit == 23, "worker exited normally");
             Console.WriteLine("PASS");
             return 0;
+        }
+        finally { if (!tab.Task.IsCompleted) tab.Session.Stop(); }
+    }
+    foreach (string name in new[] { "recover", "cancel" })
+    {
+        var tab = new EchoSession(name, home);
+        try
+        {
+            await tab.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            tab.Write("stale");
+            tab.Session.Resize(132, 40);
+            if (name == "cancel")
+            {
+                tab.Session.CancelRetry();
+                await tab.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                Check(tab.Report.Contains("retryCancelled") && !tab.Restarted.Task.IsCompleted, "cancel during backoff");
+                string token = File.ReadAllText(Path.Combine(home, "cancel.token"));
+                Check(!File.Exists(WorkspaceProtocol.TraceFile(token)), "forced exit discards temporary trace");
+            }
+            else
+            {
+                await tab.Restarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                tab.Write("fresh");
+                await tab.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Check(tab.Exit == 0 && await tab.Expect("fresh") && tab.Report.Contains("retries=1"),
+                    "same tab resumes with latest dimensions and no stale input");
+            }
         }
         finally { if (!tab.Task.IsCompleted) tab.Session.Stop(); }
     }
@@ -246,6 +297,8 @@ sealed class SingleByteReader(byte[] bytes) : MemoryStream(bytes)
 sealed class EchoSession
 {
     public readonly TaskCompletionSource Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public readonly TaskCompletionSource Waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public readonly TaskCompletionSource Restarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public readonly TabSession Session;
     public readonly Task Task;
     public int Exit;
@@ -277,7 +330,10 @@ sealed class EchoSession
         if (data.GetProperty("id").GetString() != Session.Id) throw new InvalidDataException();
         switch (data.GetProperty("type").GetString())
         {
-            case "running": Ready.TrySetResult(); break;
+            case "retrying": Waiting.TrySetResult(); break;
+            case "running":
+                if (!Ready.TrySetResult()) Restarted.TrySetResult();
+                break;
             case "exit":
                 Exit = data.GetProperty("code").GetInt32();
                 Report = data.GetProperty("report").GetString()!;

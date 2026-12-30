@@ -22,8 +22,27 @@
 - 点击左上方「连接管理」选择其他档案，切换时保留现有会话。点击标签栏最左侧的侧栏图标扩大终端区域。`Ctrl+Shift+F` 定位到搜索框，`Ctrl+Tab` 循环切换标签。
 - 选中文字后用 `Ctrl+Shift+C` 复制，`Ctrl+Shift+V` 粘贴。粘贴包含换行或控制字符的内容时需确认。终端中的 `Ctrl+C` 保留给远端程序。
 - 断开运行中的标签或退出整个窗口需要确认。会话结束后，最后的输出和退出码留在原标签里。手动点击「重新连接」会在原窗格位置新建连接，旧标签独立保留供查错，之前的输入不会重放。出现失败时，可点击「复制诊断」分享不含终端正文的摘要。
-- 如果空闲时经常断线，可在该档案的「设置」中展开「高级设置」，勾选「空闲保活」，保存后在新连接中生效。默认关闭，沿用已有配置。开启后桌面版使用 `ServerAliveInterval=30` 和 `ServerAliveCountMax=6`，会覆盖配置文件中对应的值。若命令已写入其中任一参数，则以命令为准。按 [OpenSSH 客户端手册](https://man.openbsd.org/ssh_config.5#ServerAliveInterval)，连续 30 s 未收到服务器数据时发送一次加密探测，连续 6 次未收到应答会断开。保活不能恢复已经中断的远程任务，软件仍需手动重连。
 - 「复制验证码」将当期验证码写入系统剪贴板。需要查看验证码时可在编辑页查看预览。密码、密钥和验证器链接由本机对话框处理。只在自己的可信设备上保存它们。
+
+## 连接中断与恢复
+
+在档案的「设置」里展开「高级设置」。下列三项分别保存，旧档案默认不启用新增的两项。保存后从新连接开始生效。
+
+| 需要解决的问题 | 设置 | 实际效果 |
+| --- | --- | --- |
+| 长时间无输出后失联 | 勾选「空闲保活」 | 连续 30 s 未收到数据时发送加密探测，连续 6 次没有应答会断开。命令已指定任一保活参数时按命令执行，否则使用 `ServerAliveInterval=30` 和 `ServerAliveCountMax=6`，覆盖配置文件中相应的值。参见 [OpenSSH 保活说明](https://man.openbsd.org/ssh_config#ServerAliveInterval)。 |
+| 正在操作或有输出时断线 | 勾选「登录后意外断线时自动重连」 | 确认登录且传输异常中断后，在原标签重连。分屏比例和全屏状态保留。远程会话名留空时会重新登录，原进程能否继续运行取决于服务器。 |
+| 需要回到原来的终端和程序 | 在「远程会话名（tmux）」中填写 `work` 等固定名称 | 服务器上的终端复用器 [tmux](https://man.openbsd.org/tmux.1#CLIENTS_AND_SESSIONS) 可以在连接断开后继续托管终端。首次手动连接会创建或接入同名会话。自动重连只接入已有的同名会话，找不到就停止。 |
+
+**首次使用恢复功能**。先关闭自动重连并清空远程会话名，正常连接一次，通过可信渠道核对并保存主机指纹。恢复模式会严格检查已知主机密钥，遇到新密钥或密钥变化时停止。不要为了恢复连接跳过身份检查。
+
+**在欧洲核子研究中心（CERN）的 lxplus 上使用**。只要求重新登录时，可以沿用 `ssh user@lxplus.cern.ch`，勾选自动重连。要接回原来的工作现场，请在普通连接里运行 `hostname -f` 记下实际节点。将档案中的主机改成这个完整节点名，先核验该节点指纹，再填会话名并勾选自动重连。通用入口可能分配到不同的机器，程序会拒绝在识别出的 lxplus 或 lxtunnel 公共入口上自动使用 tmux。其他服务器也应使用固定节点。不同工作请用不同名称，避免同时操作同一个远程终端。
+
+已识别的 lxplus 固定节点首次启动会话时使用 `systemd-run --scope --user`，参考 [CERN 培训材料第 24 页](https://indico.cern.ch/event/1598797/contributions/6808829/attachments/3183490/5663835/StarterKit_Bash.pdf#page=24)。服务端需要支持相关命令。节点重启、任务被清理、会话已结束或节点不可达时，程序不能恢复已丢失的进程。按 `Ctrl+B` 后松开，再按 `D` 可以主动离开 tmux 并保留会话。正常退出不触发自动重连。
+
+**重试何时停止**。首次登录失败、认证被拒、端口占用、明确的远端断开指令、档案或有效配置变化、无法确认原因时均停止。仅凭终端文字或退出码 255 不会重试。已确认断线后，如随后连接仍在建立网络连接阶段超时或网络不可达，可继续尝试。每轮最多重试 5 次，等待约 2、4、8、16、30 s，间隔随机浮动 15%。连续在线至少 60 s 后可重置连续计数，每个标签在任意 10 min 内最多自动重连 10 次。等待时可点「取消重连」，也可直接关闭标签。新连接重置本地终端画面和滚动记录，丢弃旧输入及待粘贴内容。认证按新连接的提示重新判断，不重放历史命令。需要时请按提示手动认证。
+
+**适用范围**。桌面恢复要求支持 `LogVerbose` 的系统 OpenSSH，命令使用 `ssh` 或 `ssh.exe`，支持已核验的直连交互会话及只监听本机的 `-D`。恢复模式强制每次只建连一次，端口绑定失败即停止。跳板、外部代理、任意远程命令、自定义客户端、隧道专用命令和无法核验的配置请沿用手动方式。环境变量 `WTOP_RECONNECT=0` 可禁用自动重连。命令行入口保持手动重试。
 
 ## 如何检查两个终端互不干扰
 
@@ -57,6 +76,7 @@ if (Test-Path -LiteralPath $historyFile) {
 - `src/PtyRunner.cs` 通过 [Windows 伪控制台](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session)连接 OpenSSH。保留原仓库配套的 `conpty.dll` 和 `OpenConsole.exe`，后者是伪控制台宿主。每个工作进程加入自己的 [Windows 作业对象](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)，用于回收该次连接的子进程。桌面路径不设置外部控制台的标题、输入模式和代码页。
 - 桌面档案只接受 `ssh`、`ssh.exe` 或可信的 `ssh.exe` 绝对路径。简写使用 Windows 系统目录下的 OpenSSH。旧的任意脚本档案可继续用于验证码，需修改连接命令才能在桌面运行。OpenSSH 自身会读取用户配置，导入前请检查自定义客户端、跳板和外部代理命令。只对满足原有认证策略的交互连接自动填充。详见[配置判定](docs/04-OpenSSH-Configuration.md)和[认证设计](docs/06-Authentication.md)。
 - `data\profiles\*.bin` 沿用 Windows 数据保护接口（Data Protection Application Programming Interface，DPAPI）加密格式，通常仅原电脑上的原账户可解密，详见[微软说明](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)。同一用户下的其他程序仍可能解密，勿外发档案。首次运行保留旧版从 `%LOCALAPPDATA%\wt-otp\profiles` 迁移缺失档案的行为。
+- 开启重连或命名会话后，使用 [OpenSSH 的独立诊断输出](https://man.openbsd.org/ssh.1#E) 和 [按函数选择的日志](https://man.openbsd.org/ssh_config#LogVerbose) 核验认证、通道建立和退出状态。每次连接在当前用户临时目录生成随机命名的 `wtop-*.tmp`，可能含主机、账户和认证方式等信息。每次结束时删除，强制关标签时由桌面程序补做清理。异常断电或文件被占用时可能残留，请勿分享原始文件。诊断摘要只包含分类、重试次数等信息，排障优先使用「复制诊断」。
 - `data\config.json` 保存语言，`data\WebView2` 是独立界面缓存，`data\logs` 保存运行日志。默认按会话写入 `data\logs\diag\*.jsonl`，记录阶段、错误类型和退出码等，诊断记录可能包含档案名。程序不主动保存终端全文。`WTOP_HOME` 可替换整个 `data` 目录。仅在测试时使用独立空目录。
 
 ## 命令行与开发验证
@@ -91,4 +111,4 @@ dotnet run --project .\tests\WorkspaceChecks -c Release -- --windows .\dist\chec
 
 在有 Node.js 的开发环境中，运行 `node tests/workspace-layout.cjs` 验证分屏比例、嵌套和移除。安装开发测试依赖 `playwright-core` 并将环境变量 `CHROMIUM` 指向 Chromium 浏览器后，运行 `node tests/workspace-panes.cjs` 可以离线检查真实终端界面的鼠标、键盘、后台输出和焦点隔离。此测试模拟桌面宿主消息，Windows 窗口边框、任务栏及真实远程网络仍需真机检查。
 
-分屏版基于已核对的 `main` 提交 `67cecdb8b98ebed5499b5eb70a99accaa985ed60`。用 `git status --short` 检查新增文件，`git diff 67cecdb` 查看与该提交的差异。最初的桌面改版基于 `a1fca6a1d9240ed2f01fb85648a9ff84fa3a44db`。`docs` 和 `review` 中早期设计与审查资料保留作历史参考。
+本次断线恢复改动前的 `main` 提交为 `46d4db834fc2884b3e2d97c29ef06f5f5e7ba63f`，可用 `git diff 46d4db8` 查看已跟踪文件的差异，用 `git status --short` 查看新增文件。分屏版基于已核对的 `main` 提交 `67cecdb8b98ebed5499b5eb70a99accaa985ed60`。用 `git status --short` 检查新增文件，`git diff 67cecdb` 查看与该提交的差异。最初的桌面改版基于 `a1fca6a1d9240ed2f01fb85648a9ff84fa3a44db`。`docs` 和 `review` 中早期设计与审查资料保留作历史参考。

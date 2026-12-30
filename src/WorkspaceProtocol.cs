@@ -20,6 +20,13 @@ public static class WorkspaceProtocol
     public const string HintPrefix = "wtop:hint:";
     public const string Ready = "wtop:pty-ready";
     public const string InputClosed = "wtop:input-closed";
+    public const string Pause = "wtop:pause-input";
+    public const string RetryPrefix = "wtop:retry:";
+    public const string RecoveryRefused = "wtop:recovery-unsupported";
+    public const string PoolRefused = "wtop:fixed-host-required";
+    public const string Changed = "wtop:settings-changed";
+    public const string Limit = "wtop:retry-limit";
+    public const string TraceToken = "WTOP_WORKSPACE_TOKEN";
     public const string Refused = "wtop:unsupported-command";
 
     public static ProcessStartInfo StartInfo(string directory, string sessionId, string profile, int cols, int rows)
@@ -38,8 +45,17 @@ public static class WorkspaceProtocol
         foreach (var key in new[] { "WT_SESSION","WT_PROFILE_ID","WTOP_TEST_GUI_THROW" })
             start.Environment.Remove(key);
         start.Environment["WTOP_HOME"] = Path.GetFullPath(ProfileStore.HomeDir);
-        start.Environment["WTOP_RECONNECT"] = "0";
+        start.Environment[TraceToken] = Guid.NewGuid().ToString("N");
         return start;
+    }
+
+    public static bool ValidSessionName(string name) => name.Length is > 0 and <= 32 &&
+        char.IsAsciiLetterOrDigit(name[0]) && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+
+    public static string TraceFile(string token)
+    {
+        if (!Guid.TryParseExact(token, "N", out _)) throw new ArgumentException("Invalid trace token");
+        return Path.Combine(Path.GetTempPath(), "wtop-" + token + ".tmp");
     }
 
     // An isolated, bounded, local check. It uses the workspace pipe and pseudoconsole
@@ -111,11 +127,15 @@ public static class WorkspaceProtocol
         return frame;
     }
 
-    public static (byte[]? Data, int Columns, int Rows) Read(Stream stream)
+    // Only a managed desktop worker can accept a boundary between two SSH processes.
+    public static byte[] EndAttempt() => [255, 255, 255, 255];
+
+    public static (byte[]? Data, int Columns, int Rows) Read(Stream stream, bool allowBoundary = false)
     {
         Span<byte> header = stackalloc byte[4];
         stream.ReadExactly(header);
         int count = BinaryPrimitives.ReadInt32LittleEndian(header);
+        if (allowBoundary && count == -1) return (null, 0, 0);
         if (count < 0 || count > MaxInput) throw new InvalidDataException("Invalid frame size");
         if (count > 0)
         {

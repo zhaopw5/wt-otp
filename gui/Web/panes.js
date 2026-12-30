@@ -147,10 +147,11 @@ function createPane(tab) {
   const pending = document.createElement('div');
   pending.className = 'pending';
   pending.setAttribute('role', 'status');
-  pending.append(icon('prompt'), span(''));
+  const cancel = button('', () => post('cancelRetry', {id: tab.id}));
+  pending.append(icon('prompt'), span(''), cancel);
   pane.append(header, surface, pending);
   pane.addEventListener('pointerdown', e => {
-    if (header.contains(e.target)) return;
+    if (header.contains(e.target) || pending.contains(e.target)) return;
     if (active !== tab.id) activate(tab.id, false);
     tab.term.focus();
   }, true);
@@ -169,8 +170,17 @@ function describePane(tab) {
     button.title = label(key);
     button.setAttribute('aria-label', button.title);
   }
-  pending.hidden = tab.ended || (tab.visible && state !== 'checking');
-  pending.querySelector('span').textContent = label(state === 'checking' ? 'checking' : 'pending');
+  const retrying = state === 'retrying';
+  pending.hidden = tab.ended || (tab.visible && state !== 'checking' && !retrying);
+  pending.classList.toggle('retrying', retrying);
+  const cancel = pending.querySelector('button');
+  cancel.hidden = !retrying;
+  cancel.textContent = cancel.title = label('cancelRetry');
+  cancel.setAttribute('aria-label', cancel.title);
+  pending.querySelector('span').textContent = retrying
+    ? label('retryIn').replace('{0}', Math.max(1, Math.round(tab.retry.wait / 1000)))
+        .replace('{1}', tab.retry.next).replace('{2}', tab.retry.limit)
+    : label(state === 'checking' ? 'checking' : 'pending');
   if (tab.id === active) pending.id = 'pending';
   else pending.removeAttribute('id');
 }

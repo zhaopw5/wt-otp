@@ -311,6 +311,7 @@ public static class Program
 
         // R2：命令分类（argv 严格白名单 + 有效配置只读核验）。只认可已验证的有限结构；未知/不确定 → OneShot（不删参数、不猜）。
         CommandDecision decision;
+        DesktopRecovery? recovery = null;
         var execCommand = command;
         if (sshMode && opts.Positional.Count == 1 && opts.Rest.Count == 0)
         {
@@ -324,7 +325,19 @@ public static class Program
                         Source = "process", Action = "stop", Reason = "unsupported-command" });
                     return 2;
                 }
+                string? token = Environment.GetEnvironmentVariable(WorkspaceProtocol.TraceToken);
+                Environment.SetEnvironmentVariable(WorkspaceProtocol.TraceToken, null);
+                bool recover = profile.DesktopTmuxSession != null ||
+                    profile.DesktopReconnect && Environment.GetEnvironmentVariable("WTOP_RECONNECT") != "0";
+                if (recover && (token == null || Path.IsPathFullyQualified(spec!.Exe) ||
+                    SshClassifier.Classify(spec, null).Kind != CommandKind.InteractiveSsh))
+                {
+                    Console.Error.WriteLine(WorkspaceProtocol.RecoveryRefused);
+                    return 2;
+                }
                 spec = WorkspaceProtocol.WithKeepAlive(WorkspaceProtocol.Resolve(spec!), profile.DesktopKeepAlive);
+                if (recover)
+                    recovery = new DesktopRecovery(spec, profile.DesktopTmuxSession, WorkspaceProtocol.TraceFile(token!));
             }
             if (spec is null)
             {
@@ -335,7 +348,12 @@ public static class Program
                 decision = SshClassifier.Classify(spec, null);   // argv 层；cfg=null 时若 argv 通过 → InteractiveSsh / config-unknown
                 if (decision.Kind == CommandKind.InteractiveSsh)
                 {
-                    var cfg = SshConfigProbe.TryRead(spec, out var why);
+                    var cfg = SshConfigProbe.TryRead(recovery?.ProbeCommand() ?? spec, out var why);
+                    if (recovery?.Validate(cfg) is { } refusal)
+                    {
+                        Console.Error.WriteLine(refusal);
+                        return 2;
+                    }
                     decision = SshClassifier.Classify(spec, cfg);   // 有效配置层（ssh -G，只读、3s 超时、失败 → 未知 → 仅手动连接）
                     if (cfg is null)
                         Log.Info("wtop", $"ssh config probe: unknown ({why}) -> manual connect only (no auto-fill / no auto-retry)");
@@ -356,10 +374,11 @@ public static class Program
         if (sshMode && !_workspaceSize.HasValue)
             Console.Write("\r\n[wtop] " + I18n.T("start.manualOnly") + "\r\n");
 
-        return RunProxied(snapshot, execCommand, decision);
+        return RunProxied(snapshot, execCommand, decision, recovery);
     }
 
-    private static int RunProxied(ProfileStore.ProfileSnapshot snapshot, string commandLine, CommandDecision decision)
+    private static int RunProxied(ProfileStore.ProfileSnapshot snapshot, string commandLine, CommandDecision decision,
+        DesktopRecovery? recovery = null)
     {
         var sessionId = _sessionIdOverride ?? Diag.NewSessionId();
         using var sessionScope = Diag.TrackSession(sessionId);   // R3：活动会话登记 + 退出时有界 Flush
@@ -377,9 +396,11 @@ public static class Program
         if (profile.NodeOptimize)
             Log.Info("wtop", "node-pick: paused by policy (docs/02) -> profile option kept for migration hint only");
 
-        bool autoReconnect = decision.AutoRetry && profile.AutoReconnect
+        bool autoReconnect = (_workspaceSize.HasValue ? recovery != null && profile.DesktopReconnect
+                                                     : decision.AutoRetry && profile.AutoReconnect)
                              && Environment.GetEnvironmentVariable("WTOP_RECONNECT") != "0";
-        var policy = RetryPolicy.FromEnvironment(out var policyNote);
+        string? policyNote = null;
+        var policy = _workspaceSize.HasValue ? new RetryPolicy() : RetryPolicy.FromEnvironment(out policyNote);
         var budget = new RetryBudget(policy, () => Environment.TickCount64);
         if (policyNote is not null)
         {
@@ -422,7 +443,7 @@ public static class Program
 
             Log.Info("wtop", $"profile={profile.Name} attempt #{attempt} starting");
 
-            var runner = new PtyRunner { WorkspaceSize = _workspaceSize };
+            var runner = new PtyRunner { WorkspaceSize = _workspaceSize, Restartable = recovery != null && autoReconnect };
             runner.OnChildStarted = () =>
             {
                 if (pendingReservation is not null)
@@ -458,7 +479,8 @@ public static class Program
                     flow,
                     profile.Password,
                     ct => Totp.NowFresh(profile.Digits, profile.Period, profile.Algorithm, key, ct: ct),
-                    write: bytes => runner.WriteInput(bytes),
+                    write: bytes => recovery != null && !recovery.Read().PromptAllowed
+                        ? WriteResult.NotStarted : runner.WriteInput(bytes),
                     info: msg => Log.Info("wtop", msg),
                     warn: msg => Log.Warn("wtop", msg),
                     error: msg => Log.Error("wtop", msg),
@@ -503,10 +525,11 @@ public static class Program
             int exitCode = 0;
             bool exitKnown = false;
             string? localError = null;
+            ClientStatus? client = null;
             CleanupState cleanup = CleanupState.Unknown;
             try
             {
-                exitCode = runner.Run(baseCommand);
+                exitCode = runner.Run(recovery?.Start(attempt > 1) ?? baseCommand);
                 exitKnown = runner.ExitCodeKnown;
             }
             catch (Exception ex)
@@ -521,6 +544,12 @@ public static class Program
                 try { injector?.Cancel(); } catch { }
                 try { tickTimer?.Dispose(); } catch { }
                 try { runner.Dispose(); } catch (Exception ex) { runner.MarkDisposeFailed(ex); }
+                if (runner.OutputPumpJoined) terminal.Finish();
+                if (recovery != null)
+                {
+                    if (exitKnown) client = recovery.Read(terminal.PeerClosed);
+                    recovery.Dispose();
+                }
                 if (pendingReservation is not null)
                 {
                     budget.AbortReservation(pendingReservation);
@@ -535,7 +564,7 @@ public static class Program
             }
 
             // ---- 汇总本轮事实（R1：来源可信度分开；没有可信来源就一律 Unknown）----
-            bool channelFault = runner.OutputReadFailed;
+            bool channelFault = runner.OutputReadFailed || runner.Restartable && (runner.InputReadFailed || !runner.InputDrained);
             bool profileChanged = true;
             if (ProfileStore.TryReadSnapshot(profile.Name, out var nowSnap, out _) && nowSnap is not null)
                 profileChanged = nowSnap.Version != version;
@@ -547,9 +576,14 @@ public static class Program
                 Diag.Event(sessionId, attempt, DiagEvent.EvidenceObserved, new DiagFields { Source = "terminal", Trusted = false, Reason = "session-entered" });
             }
             var lifetimeMs = Environment.TickCount64 - attemptStartMs;
-            if (runner.OutputPumpJoined) terminal.Finish();
             var lastFault = terminal.LastTransport;
             var hint = runner.OutputPumpJoined ? terminal.Hint : TerminalHint.None;
+            if (client != null && client.Hint != TerminalHint.None) hint = client.Hint;
+            if (client?.Accepted == true)
+                Diag.Event(sessionId, attempt, DiagEvent.TargetConfirmed, new DiagFields { Source = "ssh-diag", Trusted = true });
+            if (client?.Fault != null)
+                Diag.Event(sessionId, attempt, DiagEvent.TransportFault, new DiagFields {
+                    Source = "ssh-diag", Transport = client.Fault, Trusted = true });
             if (exitKnown && exitCode != 0 && _workspaceSize.HasValue)
                 Console.Error.WriteLine(WorkspaceProtocol.HintPrefix + hint);
             string last = lastOutputAt is long at ? (Environment.TickCount64 - at) + "ms" : "none";
@@ -566,14 +600,15 @@ public static class Program
                 CleanupDetail = localError ?? (runner.DisposeFailed ? "dispose" : null),
                 WaitFailed = runner.WaitFailed,
                 ChannelFault = channelFault,
-                // 没有可信适配器：终端文本最多 TerminalOnly；可信目标确认/可信传输故障在 05–07 之前永远是 Unknown/None。
-                Target = flow.SessionEntered ? TargetEvidence.TerminalOnly : TargetEvidence.Unknown,
-                TargetConfirmedAtMs = null,
+                Target = client?.Accepted == true ? TargetEvidence.Trusted :
+                    flow.SessionEntered ? TargetEvidence.TerminalOnly : TargetEvidence.Unknown,
+                TargetConfirmedAtMs = client?.Accepted == true ? childExitTick - Math.Min(lifetimeMs, client.OnlineMs) : null,
                 DisconnectAtMs = exitKnown ? childExitTick : null,
-                TransportFault = lastFault,
-                FaultTrust = lastFault is not null ? FaultTrust.TerminalOnly : FaultTrust.None,
-                AuthRejected = flow.AuthRejected,
-                AuthOutcomeUnknown = false, // 06 才有请求级投递/确认状态
+                TransportFault = client?.Fault ?? lastFault,
+                FaultTrust = client?.Fault != null ? FaultTrust.Trusted :
+                    lastFault is not null ? FaultTrust.TerminalOnly : FaultTrust.None,
+                AuthRejected = flow.AuthRejected || client?.Hint == TerminalHint.Authentication,
+                AuthOutcomeUnknown = recovery != null && client?.Accepted != true && (flow.PasswordSent || flow.OtpSent),
                 CredentialTouched = flow.PasswordPromptSeen || flow.PasswordSent || flow.OtpSent,
                 ManualInput = runner.UserInputSeen,
                 CommandKind = kind,
@@ -586,7 +621,13 @@ public static class Program
 
             if (outcome.Action != RetryAction.Retry)
             {
-                if (flow.AuthRejected)
+                if (recovery != null)
+                {
+                    if (outcome.Reason is "limit-reached" or "rolling-limit") Console.Error.WriteLine(WorkspaceProtocol.Limit);
+                    if (outcome.Reason == "profile-changed") Console.Error.WriteLine(WorkspaceProtocol.Changed);
+                    Log.Info("wtop", $"exit: stop ({outcome.Reason}) code={exitCode} retries={budget.ExtraLaunched}");
+                }
+                else if (flow.AuthRejected)
                 {
                     Log.Warn("wtop", $"exit: authentication rejected -> stop (code={exitCode})");
                     Console.Write("\r\n[wtop] " + I18n.T("stop.auth") + "\r\n");
@@ -615,7 +656,8 @@ public static class Program
                     RollingWindowSec: (int)(policy.RollingWindowMs / 1000));
                 Log.Warn("wtop", $"exit: cannot reserve retry ({denyReason})");
                 owner.Ended(denied.Reason, exitKnown, exitCode, "stop", "process");
-                Console.Write("\r\n[wtop] " + StopManualMessage(denied, profile.Name) + "\r\n");
+                if (recovery == null) Console.Write("\r\n[wtop] " + StopManualMessage(denied, profile.Name) + "\r\n");
+                else Console.Error.WriteLine(WorkspaceProtocol.Limit);
                 Diag.Flush();
                 return exitCode;
             }
@@ -631,12 +673,27 @@ public static class Program
                 RequestId = "res-" + res.Id,
                 Source = "process",
             });
-            Console.Write($"\r\n[wtop] 连接断开，{Math.Max(1, (int)Math.Round(wait / 1000.0))} 秒后自动重连（第 {budget.ExtraLaunched + 1} 次，上限 {outcome.RetriesLimit}）；按 Ctrl+C 可取消。\r\n");
-
-            // 可取消等待：Ctrl+C → 立刻停；返回 false → 不得再启动下一轮。
             bool proceed; bool cancelledWait;
+            if (recovery != null)
+            {
+                Console.Error.WriteLine($"{WorkspaceProtocol.RetryPrefix}{wait}:{budget.ExtraLaunched + 1}:{outcome.RetriesLimit}");
+                // The parent supplies the latest dimensions after the delay. EOF
+                // (parent closed) or any stale input cancels the reservation.
+                using var pipe = Console.OpenStandardInput();
+                try
+                {
+                    var frame = WorkspaceProtocol.Read(pipe);
+                    proceed = frame.Data == null;
+                    if (proceed) _workspaceSize = (frame.Columns, frame.Rows);
+                }
+                catch (IOException) { proceed = false; }
+                cancelledWait = !proceed;
+            }
+            else
             using (var cts = new CancellationTokenSource())
             {
+                Console.Write("\r\n[wtop] " + I18n.T("retry.wait", Math.Max(1, (int)Math.Round(wait / 1000.0)),
+                    budget.ExtraLaunched + 1, outcome.RetriesLimit) + "\r\n");
                 ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; cts.Cancel(); };
                 Console.CancelKeyPress += handler;
                 try { proceed = WaitForRetry(wait, out cancelledWait, cts.Token); }
@@ -650,21 +707,23 @@ public static class Program
                 owner.Cancelled("user-cancelled", "user");
                 owner.RetryCancelled("user-cancelled", "res-" + res.Id, "user");
                 owner.Ended("user-cancelled", false, 0, "stop", "user");
-                Console.Write("\r\n[wtop] 已取消自动重连。\r\n");
+                if (recovery == null) Console.Write("\r\n[wtop] " + I18n.T("retry.cancelled") + "\r\n");
                 Diag.Flush();
                 return 130;
             }
 
             // 等待后重读快照：版本必须与本轮计划一致（不一致/删除/读不了 → 转人工，不混用旧命令与新档案）。
             ProfileStore.ProfileSnapshot? afterSnap = null;
-            if (!ProfileStore.TryReadSnapshot(profile.Name, out afterSnap, out _) || afterSnap is null || afterSnap.Version != version)
+            if (!ProfileStore.TryReadSnapshot(profile.Name, out afterSnap, out _) || afterSnap is null || afterSnap.Version != version
+                || recovery != null && recovery.Validate(SshConfigProbe.TryRead(recovery.ProbeCommand(), out _)) != null)
             {
                 budget.AbortReservation(res);
                 var changed = new RetryOutcome(RetryAction.Manual, "profile-changed", RetriesUsed: budget.ExtraLaunched, RetriesLimit: policy.MaxExtra);
                 Log.Warn("wtop", "exit: profile changed/unreadable while waiting -> manual retry");
                 owner.RetryCancelled("profile-changed", "res-" + res.Id, "process");
                 owner.Ended("profile-changed", exitKnown, exitCode, "stop", "process");
-                Console.Write("\r\n[wtop] " + StopManualMessage(changed, profile.Name) + "\r\n");
+                if (recovery == null) Console.Write("\r\n[wtop] " + StopManualMessage(changed, profile.Name) + "\r\n");
+                else Console.Error.WriteLine(WorkspaceProtocol.Changed);
                 Diag.Flush();
                 return exitCode;
             }

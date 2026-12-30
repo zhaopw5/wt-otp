@@ -86,6 +86,8 @@ internal sealed class PtyRunner : IDisposable
     }
 
     public (int Columns, int Rows)? WorkspaceSize { get; init; }
+    public bool Restartable { get; init; }
+    public bool InputDrained { get; private set; }
     private volatile int _pendingSize;
     private volatile bool _pipeClosed;
     private AutoResetEvent? _workspaceChanged;
@@ -222,9 +224,9 @@ internal sealed class PtyRunner : IDisposable
             if (WorkspaceSize.HasValue)
             {
                 _closing = true;
-                // Ask the parent to close only stdin, waking the blocking reader.
-                // Keep the output and diagnostics pipes alive through the final frame.
-                try { Console.Error.WriteLine(WorkspaceProtocol.InputClosed); } catch (IOException) { }
+                // Drain old keystrokes up to a boundary before reusing the input pipe.
+                try { Console.Error.WriteLine(Restartable ? WorkspaceProtocol.Pause : WorkspaceProtocol.InputClosed); }
+                catch (IOException) { }
                 // The output thread must still be draining during close, including the final frame.
                 if (!released && !WaitFailed) CloseConsole();
             }
@@ -370,9 +372,15 @@ internal sealed class PtyRunner : IDisposable
         try
         {
             using var input = Console.OpenStandardInput();
-            while (!_closing)
+            while (Restartable || !_closing)
             {
-                var frame = WorkspaceProtocol.Read(input);
+                var frame = WorkspaceProtocol.Read(input, Restartable);
+                if (frame is (null, 0, 0))
+                {
+                    InputDrained = _closing;
+                    break;
+                }
+                if (_closing && Restartable) continue;
                 if (_closing) break;
                 if (frame.Data is null)
                 {

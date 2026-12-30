@@ -35,6 +35,10 @@ public sealed class SshEffectiveConfig
     public string? ProxyCommand { get; init; }
     public string? GatewayPorts { get; init; }
     public string? BatchMode { get; init; }
+    internal string? HostName { get; init; }
+    internal bool RecoverySafe { get; init; }
+    internal bool HasDynamicForward { get; init; }
+    internal string? ConfigText { get; init; }
     public int Fields { get; init; }
 
     /// <summary>
@@ -47,9 +51,11 @@ public sealed class SshEffectiveConfig
         var relevant = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "remotecommand", "sessiontype", "requesttty", "forwardx11", "forwardx11trusted", "proxyjump", "proxycommand", "gatewayports", "batchmode",
+            "hostname", "user", "port", "controlmaster", "permitlocalcommand", "tunnel", "forkafterauthentication",
         };
         var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         int count = 0;
+        bool unsafeForward = false;
         foreach (var rawLine in stdout.Split('\n'))
         {
             var line = rawLine.Trim();
@@ -58,6 +64,8 @@ public sealed class SshEffectiveConfig
             if (sp <= 0) continue;
             var key = line[..sp];
             var val = line[(sp + 1)..].Trim();
+            if (key.Equals("dynamicforward", StringComparison.OrdinalIgnoreCase) && !SshClassifier.LocalDynamicForward(val))
+                unsafeForward = true;
             if (seen.TryGetValue(key, out var old))
             {
                 // 无关键的重复（真实 ssh -G 的 identityfile 等）忽略；分类相关键重复且不同 → 有歧义，当未知
@@ -69,8 +77,20 @@ public sealed class SshEffectiveConfig
         }
         if (count == 0) return null;
         string? G(string k) => seen.TryGetValue(k, out var v) ? v : null;
+        bool Off(string key) => G(key) is "no" or "false" or "none";
         return new SshEffectiveConfig
         {
+            HostName = G("hostname"),
+            ConfigText = stdout,
+            HasDynamicForward = seen.ContainsKey("dynamicforward"),
+            RecoverySafe = !string.IsNullOrEmpty(G("hostname")) && !string.IsNullOrEmpty(G("user"))
+                && int.TryParse(G("port"), out int port) && port is >= 1 and <= 65535
+                && G("sessiontype") is "default" or "shell" && G("requesttty") is "auto" or "yes" or "true" or "force"
+                && Off("batchmode") && Off("controlmaster") && Off("permitlocalcommand") && Off("tunnel")
+                && Off("forkafterauthentication") && Off("forwardx11")
+                && !seen.ContainsKey("localcommand") && !seen.ContainsKey("controlpath")
+                && !seen.ContainsKey("localforward") && !seen.ContainsKey("remoteforward")
+                && !unsafeForward && !seen.ContainsKey("knownhostscommand"),
             RemoteCommand = G("remotecommand"),
             SessionType = G("sessiontype"),
             RequestTty = G("requesttty"),
@@ -213,7 +233,7 @@ public static class SshClassifier
 
     // A local dynamic forward can accompany a normal interactive shell. Do not
     // broaden the eligible set to wildcard binds, remote jobs or tunnel-only sessions.
-    private static bool LocalDynamicForward(string value)
+    internal static bool LocalDynamicForward(string value)
     {
         int colon = value.LastIndexOf(':');
         if (colon >= 0)

@@ -187,10 +187,13 @@ internal sealed class MainForm : Form
                     if (text.Length is > 0 and <= 65536) { Clipboard.SetText(text); Notify("copied"); }
                     else Notify("selectText");
                     return;
+                case "cancelRetry":
+                    if (_sessions.TryGetValue(id, out var retry)) retry.CancelRetry();
+                    return;
                 case "close":
                     if (_sessions.TryGetValue(id, out var tab))
                     {
-                        if (!Confirm(I18n.T("ui.closeOne", tab.Name))) return;
+                        if (!tab.Retrying && !Confirm(I18n.T("ui.closeOne", tab.Name))) return;
                         if (_sessions.Remove(id)) tab.Stop();
                     }
                     Send(new { type = "closed", id });
@@ -204,14 +207,17 @@ internal sealed class MainForm : Form
                         if (WorkspaceProtocol.ValidSize(cols, rows))
                             session.Resize(cols, rows);
                     }
+                    else if (session.Retrying || Number("generation") != session.Generation) return;
                     else if (type == "paste")
                     {
+                        int generation = session.Generation;
                         string paste = Clipboard.GetText();
                         if (paste.Length == 0) return;
                         if (Encoding.UTF8.GetByteCount(paste) > WorkspaceProtocol.MaxInput - 16)
                         { Notify("tooLarge"); return; }
                         if (paste.Any(char.IsControl) && !Confirm(I18n.T("ui.pasteConfirm", session.Name))) return;
-                        if (_sessions.ContainsKey(id)) Send(new { type = "paste", id, data = paste });
+                        if (_sessions.ContainsKey(id) && session.Generation == generation && !session.Retrying)
+                            Send(new { type = "paste", id, data = paste, generation });
                     }
                     else
                     {
@@ -251,6 +257,9 @@ internal sealed class MainForm : Form
     {
         if (!WorkspaceProtocol.IsSsh(SshCommandLine.TryParse(p.BuildDefaultCommand())))
         { Notify("unsupported"); return; }
+        if (p.DesktopTmuxSession != null && _sessions.Values.Any(tab =>
+            tab.Name.Equals(p.Name, StringComparison.OrdinalIgnoreCase)))
+        { Notify("workspaceBusy"); return; }
         var tab = new TabSession(p.Name, AppContext.BaseDirectory, Send, id => _sessions.Remove(id));
         _sessions.Add(tab.Id, tab);
         // Echo the placement with its own result. Several opens may be in flight at once.

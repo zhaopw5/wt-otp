@@ -18,6 +18,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="WorkspaceChecks" />
     <!-- gui\ 是独立的 WinForms 项目，不编进命令行工具 -->
     <Compile Remove="gui\**" />
     <None Remove="gui\**" />

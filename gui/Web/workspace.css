@@ -105,7 +105,7 @@ section { margin-top: clamp(30px, 7vh, 65px) }
 .dot { display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; background: #93a3b3 }
 #list .dot { margin-left: auto }
 .dot.running { background: #2dc599 }
-.dot.starting { background: #e6b562 }
+.dot.starting, .dot.retrying { background: #e6b562 }
 .dot.failed { background: #ec8b71 }
 #panes { position: relative; flex: 1; min-height: 0; overflow: hidden }
 /* The host element of each terminal stays mounted as its rectangle changes. */
@@ -161,6 +161,9 @@ section { margin-top: clamp(30px, 7vh, 65px) }
 .exit { gap: 16px; padding: 12px 16px; justify-content: space-between }
 .pending { display: flex; align-items: center; gap: 9px; position: absolute; z-index: 3; left: 14px; right: 14px; bottom: 16px; color: #abc6d6; font-size: 13px; pointer-events: none }
 .pending svg { color: #8fdfcb }
+.pending.retrying { background: #1e3040; color: #ffe4ae; padding: 6px 10px; border-radius: 5px; flex-wrap: wrap; width: fit-content; max-width: calc(100% - 28px) }
+.pending.retrying button { pointer-events: auto; background: #354d60; color: #f1f6fa; border-radius: 4px; padding: 4px 10px; font-size: 12px }
+.pending.retrying button:hover { background: #476479 }
 .exit { flex-wrap: wrap; gap: 10px; max-height: 46%; overflow: auto }
 .exit p { flex: 1 1 265px; overflow-wrap: anywhere }
 #diagnostics { background: #2b4254 }

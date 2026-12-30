@@ -21,6 +21,7 @@ internal sealed class TerminalEvidence
     public long Bytes { get; private set; }
     public TerminalHint Hint { get; private set; }
     public string? LastTransport { get; private set; }
+    public bool PeerClosed { get; private set; }
     public Action<string>? OnTransport { get; init; }
 
     public void Observe(ReadOnlySpan<byte> bytes)
@@ -52,6 +53,11 @@ internal sealed class TerminalEvidence
         if (_line.Length == 0) return;
         var line = _line.ToString();
         _line.Clear();
+        // With a terminal allocated, OpenSSH can append a generic "Connection
+        // to <host> closed." after its more specific peer-disconnect line.
+        var text = line.AsSpan().Trim().TrimEnd('.');
+        if (!text.IsEmpty && !(PeerClosed && text.StartsWith("Connection to ") && text.EndsWith(" closed")))
+            PeerClosed = text.EndsWith("closed by remote host", StringComparison.OrdinalIgnoreCase);
         var fault = Program.ClassifyTransportFault(line);
         if (fault != null && _seen.Add(fault))
         {

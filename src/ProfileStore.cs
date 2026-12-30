@@ -22,6 +22,14 @@ public sealed class Profile
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool DesktopKeepAlive { get; set; }
 
+    // Older profiles often have AutoReconnect=true despite manual-only behavior.
+    // Desktop recovery needs separate, explicit consent.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool DesktopReconnect { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DesktopTmuxSession { get; set; }
+
     /// <summary>
     /// 登录密码。为空表示不禁用自动填密码，仍由用户自己敲。
     /// 和种子一起存在 DPAPI 加密的档案文件里。
