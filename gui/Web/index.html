@@ -103,8 +103,12 @@
       <button id="paste" data-title="paste"><svg><use href="#i-paste"/></svg><span data-label="paste"></span></button>
       <button id="disconnect"><svg><use href="#i-close"/></svg><span></span></button>
     </div>
-    <div id="panes"></div>
-    <div class="exit" hidden><p id="detail"></p><button id="retry"><svg><use href="#i-reload"/></svg><span data-label="retry"></span></button></div>
+    <div id="panes">
+      <div id="pending" role="status" hidden><svg><use href="#i-prompt"/></svg><span></span></div>
+    </div>
+    <div class="exit" hidden><p id="detail"></p>
+    <button id="diagnostics" hidden><svg><use href="#i-copy"/></svg><span data-label="copyDiagnostics"></span></button>
+    <button id="retry"><svg><use href="#i-reload"/></svg><span data-label="retry"></span></button></div>
   </div>
   <div id="notice" role="status" hidden></div>
 </main>

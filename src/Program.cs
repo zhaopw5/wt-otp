@@ -11,12 +11,13 @@ public static class Program
 
     public static int Main(string[] argv)
     {
-        bool hosted = argv.FirstOrDefault() == WorkspaceProtocol.Verb;
+        bool hosted = argv.FirstOrDefault() is WorkspaceProtocol.Verb or WorkspaceProtocol.CheckVerb;
         uint oldPage = OperatingSystem.IsWindows() && !hosted ? Native.GetConsoleOutputCP() : 0;
         try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
 
         try
         {
+            if (argv is [WorkspaceProtocol.EchoVerb]) return PtyProbe.Echo();
             if (hosted)
             {
                 if (argv.Length != 5 || !Diag.IsValidSessionId(argv[1]) || !ProfileStore.IsValidName(argv[2])
@@ -27,6 +28,8 @@ public static class Program
                 _sessionIdOverride = argv[1];
                 WorkspaceJob.BindCurrentWorker();
                 _workspaceSize = (columns,rows);
+                if (argv[0] == WorkspaceProtocol.CheckVerb)
+                    return PtyProbe.Workspace(columns, rows);
                 I18n.Load(ConfigStore.Load().Lang);
                 return CmdProxy([argv[2]],sshMode: true);
             }
@@ -339,7 +342,8 @@ public static class Program
                     else
                         Log.Info("wtop", $"ssh config verified: kind={decision.Kind} route={decision.Route} reason={decision.Reason} autofill={decision.AutoFill} autoretry={decision.AutoRetry}");
                 }
-                execCommand = SshCommandLine.Render(SshCommandLine.AugmentKeepAlive(spec));   // 最终交给子进程的 argv（含保活参数）
+                // The desktop must execute the same options it checked with ssh -G.
+                execCommand = SshCommandLine.Render(_workspaceSize.HasValue ? spec : SshCommandLine.AugmentKeepAlive(spec));
             }
         }
         else
@@ -366,14 +370,14 @@ public static class Program
         bool interactive = kind == CommandKind.InteractiveSsh;
         bool autoFill = decision.AutoFill;   // R2：命令类型 / 自动填充 / 自动重试 分开；未验证配置 → 只手动连接
 
-        // R2：commandLine 已由 CmdProxy 按 argv 数组渲染（ssh 命令含保活参数；值仍是 15/3/TCPKeepAlive=yes/ConnectTimeout=60）。
+        // Desktop sessions inherit the user's OpenSSH configuration without injecting overrides.
         var baseCommand = commandLine;
 
         // 节点择优：docs/02 起暂停（不再自动选点；档案旧选项保留用于迁移提示；不再写 logs\ssh-node-pick-*.cfg）。
         if (profile.NodeOptimize)
             Log.Info("wtop", "node-pick: paused by policy (docs/02) -> profile option kept for migration hint only");
 
-        bool autoReconnect = profile.AutoReconnect
+        bool autoReconnect = decision.AutoRetry && profile.AutoReconnect
                              && Environment.GetEnvironmentVariable("WTOP_RECONNECT") != "0";
         var policy = RetryPolicy.FromEnvironment(out var policyNote);
         var budget = new RetryBudget(policy, () => Environment.TickCount64);
@@ -405,11 +409,12 @@ public static class Program
             attempts++;
             var attempt = attempts;
             var attemptStartMs = Environment.TickCount64;
-            var lastOutputAt = DateTime.Now;
-            var sshCarry = "";
-            var seenSshFaults = new HashSet<string>();
-            string? lastFault = null;
-            // R3：这一轮 attempt 的观测顺序与终态事件唯一所有者（检测点取时间；Decision/SessionEnded 最多一条）。
+            long? lastOutputAt = null;
+            var terminal = new TerminalEvidence {
+                OnTransport = fault => Diag.Event(sessionId, attempt, DiagEvent.TransportFault, new DiagFields {
+                    Transport = fault, Source = "terminal", Trusted = false })
+            };
+
             var owner = new SessionOwner(profile.Name, () => Diag.ElapsedMs(sessionId),
                 (ev, f, atMs) => Diag.Event(sessionId, attempt, ev, f, atMs));
             long? childExitTick = null;
@@ -427,7 +432,11 @@ public static class Program
                     pendingReservation = null;
                 }
                 owner.ChildStarted();
-                if (_workspaceSize.HasValue) Console.Error.WriteLine(WorkspaceProtocol.Ready);
+                if (_workspaceSize.HasValue)
+                {
+                    Console.Error.WriteLine(autoFill ? WorkspaceProtocol.Automatic : WorkspaceProtocol.Manual);
+                    Console.Error.WriteLine(WorkspaceProtocol.Ready);
+                }
             };
             runner.OnChildExitedObserved = (waitOk, exitKnownFlag, code) =>
             {
@@ -459,25 +468,11 @@ public static class Program
 
             runner.OnOutput = (buffer, count) =>
             {
-                lastOutputAt = DateTime.Now;
-                // 终端文本只作「线索」：归成 TransportFault 类别，FaultTrust=TerminalOnly → 不授权重试（R1）。
-                var chunkText = Encoding.UTF8.GetString(buffer, 0, count);
-                var lines = (sshCarry + chunkText).Split('\n');
-                sshCarry = lines[^1].Length <= 300 ? lines[^1] : "";
-                for (int li = 0; li < lines.Length - 1; li++)
-                {
-                    var line = CleanLine(lines[li]);
-                    if (line.Length == 0 || line.Length > 300) continue;
-                    var k = ClassifyTransportFault(line);
-                    if (k is not null && seenSshFaults.Add(k))
-                    {
-                        lastFault = k;
-                        Diag.Event(sessionId, attempt, DiagEvent.TransportFault, new DiagFields
-                        {
-                            Transport = k, Source = "terminal", Trusted = false,
-                        });
-                    }
-                }
+                lastOutputAt = Environment.TickCount64;
+                bool firstText = !terminal.Visible;
+                terminal.Observe(buffer.AsSpan(0, count));
+                if (firstText && terminal.Visible && _workspaceSize.HasValue)
+                    Console.Error.WriteLine(WorkspaceProtocol.Visible);
                 injector?.Feed(new ReadOnlySpan<byte>(buffer, 0, count));
                 // 进入会话的证据在真正看到时（tail 输出也算）记；只作终端线索，trusted=false。
                 if (!evidenceEmitted && flow.SessionEntered)
@@ -546,7 +541,16 @@ public static class Program
                 Diag.Event(sessionId, attempt, DiagEvent.EvidenceObserved, new DiagFields { Source = "terminal", Trusted = false, Reason = "session-entered" });
             }
             var lifetimeMs = Environment.TickCount64 - attemptStartMs;
-            Log.Info("wtop", $"child exited code={exitCode} exitKnown={exitKnown} sessionEntered={flow.SessionEntered} authRejected={flow.AuthRejected} session={(int)(lifetimeMs / 60000)}m{(int)(lifetimeMs % 60000 / 1000)}s lastOutput={(int)(DateTime.Now - lastOutputAt).TotalSeconds}s ago cleanup={cleanup}");
+            if (runner.OutputPumpJoined) terminal.Finish();
+            var lastFault = terminal.LastTransport;
+            var hint = runner.OutputPumpJoined ? terminal.Hint : TerminalHint.None;
+            if (exitKnown && exitCode != 0 && _workspaceSize.HasValue)
+                Console.Error.WriteLine(WorkspaceProtocol.HintPrefix + hint);
+            string last = lastOutputAt is long at ? (Environment.TickCount64 - at) + "ms" : "none";
+            Log.Info("wtop", $"session={sessionId} child exited code={exitCode} exitKnown={exitKnown} sessionEntered={flow.SessionEntered} authRejected={flow.AuthRejected} sessionMs={lifetimeMs} lastOutputAgo={last} cleanup={cleanup}");
+            Log.Info("wtop", $"session={sessionId} terminalBytes={terminal.Bytes} visibleText={terminal.Visible} terminalHint={hint} inputJoined={runner.InputPumpJoined} outputJoined={runner.OutputPumpJoined} inputFault={runner.InputReadFailed} outputFault={runner.OutputReadFailed}");
+            Diag.Event(sessionId, attempt, DiagEvent.EvidenceObserved, new DiagFields {
+                Source = "terminal", Phase = "terminal-summary", Reason = hint.ToString(), Trusted = false });
 
             var facts = new RetryFacts
             {

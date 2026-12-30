@@ -29,13 +29,16 @@ internal static class WindowsChecks
     {
         if (args.Contains("-G"))
         {
-            Console.WriteLine("hostname workstation.invalid\nforwardx11 no\nrequesttty auto\nsessiontype default");
+            Console.WriteLine("hostname workstation.invalid\nforwardx11 no\nrequesttty auto\nsessiontype default\ngatewayports no\nbatchmode no");
             return 0;
         }
-        if (Console.IsInputRedirected || Console.IsOutputRedirected ||
+        if (Console.IsInputRedirected || Console.IsOutputRedirected || Console.IsErrorRedirected ||
             Environment.GetEnvironmentVariable("WT_SESSION") != null ||
             Environment.GetEnvironmentVariable("WT_PROFILE_ID") != null)
             return 42;
+        string[] expected = Path.GetFileName(root) == "app"
+            ? ["-D", "1080", "workstation.invalid"] : ["workstation.invalid"];
+        if (!args.SequenceEqual(expected)) return 44;
         Console.WriteLine("Local workspace regression fixture. No network traffic.");
         File.WriteAllText(Path.Combine(root, "client.ready"), Environment.ProcessId.ToString());
         for (int i = 0; i < 600; i++)
@@ -48,6 +51,9 @@ internal static class WindowsChecks
 
     public static async Task RunAsync(string home, string bin)
     {
+        var channel = await WorkspaceProtocol.CheckAsync(bin, CancellationToken.None);
+        if (channel != "passed") throw new InvalidOperationException("Desktop terminal check failed: " + channel);
+        Console.WriteLine("PASS redirected desktop worker and all three pseudoconsole streams");
         var fake = Path.Combine(home, "ssh.exe");
         File.Copy(Path.Combine(home, "wtop.exe"), fake);
         var source = new Profile {
@@ -67,6 +73,11 @@ internal static class WindowsChecks
 
         foreach (bool terminalFirst in new[] { true, false })
         {
+            if (!terminalFirst)
+            {
+                source.Command = SshCommandLine.QuoteArg(fake) + " -D 1080 workstation.invalid";
+                ProfileStore.Save(source);
+            }
             var root = Directory.CreateDirectory(Path.Combine(home, terminalFirst ? "terminal" : "app")).FullName;
             string Marker(string file) => Path.Combine(root, file);
             File.WriteAllText(Marker(".isolated-workspace-check"), "");
@@ -93,6 +104,14 @@ internal static class WindowsChecks
                 }
                 app = Process.Start(desktop)!;
                 await WaitForFile(app, Marker("client.ready"));
+                string expectedMode = terminalFirst ? "interactive-verified" : "dynamic-interactive";
+                var logPath = Path.Combine(ProfileStore.HomeDir, "logs", "wtop.log");
+                for (int i = 0; ; i++)
+                {
+                    if (File.Exists(logPath) && File.ReadAllText(logPath).Contains("reason=" + expectedMode)) break;
+                    if (i >= 50) throw new InvalidOperationException("Missing expected mode: " + expectedMode);
+                    await Task.Delay(100);
+                }
                 using var remote = Process.GetProcessById(int.Parse(await File.ReadAllTextAsync(Marker("client.ready"))));
                 if (!terminalFirst)
                 {

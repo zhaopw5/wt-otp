@@ -6,6 +6,23 @@ namespace Wtop;
 /// </summary>
 internal static class PtyProbe
 {
+    public static int Workspace(int columns, int rows)
+    {
+        using var runner = new PtyRunner { WorkspaceSize = (columns, rows) };
+        string app = Path.Combine(AppContext.BaseDirectory, "wtop.exe");
+        int code = runner.Run(SshCommandLine.QuoteArg(app) + " " + WorkspaceProtocol.EchoVerb);
+        return runner.ExitCodeKnown ? code : 1;
+    }
+
+    public static int Echo()
+    {
+        if (Console.IsInputRedirected || Console.IsOutputRedirected || Console.IsErrorRedirected)
+            return 42;
+        Console.WriteLine(WorkspaceProtocol.NormalMarker);
+        Console.Error.WriteLine(WorkspaceProtocol.ErrorMarker);
+        return Console.ReadLine() == WorkspaceProtocol.InputMarker ? 0 : 43;
+    }
+
     public static int Run()
     {
         using var runner = new PtyRunner();

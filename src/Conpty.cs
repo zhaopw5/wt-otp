@@ -22,6 +22,20 @@ internal static class Conpty
     [DllImport("conpty.dll")]
     private static extern void ConptyClosePseudoConsole(IntPtr hPC);
 
+    [DllImport("conpty.dll")]
+    private static extern int ConptyReleasePseudoConsole(IntPtr hPC);
+
+    [DllImport("kernel32.dll")]
+    private static extern int ReleasePseudoConsole(IntPtr hPC);
+
+    // Drop the host's lifetime reference once the attached process owns its console.
+    // Older hosts need an explicit close on child exit to unblock the output reader.
+    public static bool TryRelease(IntPtr hPC)
+    {
+        try { return (UsingBundled ? ConptyReleasePseudoConsole(hPC) : ReleasePseudoConsole(hPC)) >= 0; }
+        catch (EntryPointNotFoundException) { return false; }
+    }
+
     private static bool? _bundled;
 
     public static bool UsingBundled

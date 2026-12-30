@@ -1599,6 +1599,34 @@ internal static class SelfTest
             else Console.WriteLine("SKIP Windows encrypted profile snapshots");
         }
 
+        Console.WriteLine("Terminal output and exit hints");
+        {
+            var samples = new (string Text, TerminalHint Hint)[]
+            {
+                ("\x1b[2J\x1b[H\x1b]0;title\x07\r\n ", TerminalHint.NoText),
+                ("ssh: Could not resolve hostname example.invalid: no such host", TerminalHint.UnknownHost),
+                ("bind [127.0.0.1]:1080: Address already in use", TerminalHint.LocalPort),
+                ("Host key verification failed.\rConnection closed by remote host", TerminalHint.HostKey),
+                ("Permission denied (publickey,keyboard-interactive).", TerminalHint.Authentication),
+                ("ssh: connect to host example.invalid port 22: Connection re\x1b[0mfused", TerminalHint.Refused),
+                ("ssh: connect to host example.invalid port 22: Connection timed out", TerminalHint.Timeout),
+                ("Network is unreachable", TerminalHint.Unreachable),
+                ("client_loop: send disconnect: Broken pipe", TerminalHint.Reset),
+                ("Unable to negotiate with peer", TerminalHint.Negotiation),
+                ("config line 1: Bad configuration option: Invalid", TerminalHint.Configuration),
+                ("This server is ready\r\n", TerminalHint.None)
+            };
+            foreach (var (message, expected) in samples)
+            {
+                var bytes = Encoding.UTF8.GetBytes(message);
+                var evidence = new TerminalEvidence();
+                for (int i = 0; i < bytes.Length; i++) evidence.Observe(bytes.AsSpan(i, 1));
+                evidence.Finish();
+                Check(evidence.Hint == expected && evidence.Bytes == bytes.Length &&
+                    evidence.Visible == (expected != TerminalHint.NoText), "Terminal hint: " + expected);
+            }
+        }
+
         Console.WriteLine("[23] R2 命令分类：argv 严格白名单 / 有效配置 / 解析-渲染 / 未知配置只保留手动连接");
         {
             CommandDecision C(string cmd, SshEffectiveConfig? cfg = null) => SshClassifier.Classify(SshCommandLine.TryParse(cmd)!, cfg);
@@ -1614,7 +1642,12 @@ internal static class SelfTest
                 ("ssh -X demo.invalid uptime", "unsupported-option"),
                 ("ssh -L 8080:localhost:80 demo.invalid", "unsupported-option"),
                 ("ssh -R 9090:localhost:22 demo.invalid", "unsupported-option"),
-                ("ssh -D 1080 demo.invalid", "unsupported-option"),
+                ("ssh -D 1080 -N demo.invalid", "unsupported-option"),
+                ("ssh -D1080 demo.invalid uptime", "remote-command"),
+                ("ssh -D 65536 demo.invalid", "unsupported-dynamic-bind"),
+                ("ssh -D *:1080 demo.invalid", "unsupported-dynamic-bind"),
+                ("ssh -D 0.0.0.0:1080 demo.invalid", "unsupported-dynamic-bind"),
+                ("ssh -D", "missing-option-value"),
                 ("ssh -T demo.invalid", "unsupported-option"),
                 ("ssh -f demo.invalid", "unsupported-option"),
                 ("ssh -o RemoteCommand=uptime demo.invalid", "config-remote-command"),
@@ -1656,6 +1689,19 @@ internal static class SelfTest
             Check(SshEffectiveConfig.TryParse("hostname a\nsessiontype none\nsessiontype default\n") is null, "ssh -G 重复且冲突的字段 → 视为未知（null）");
             var gDup = SshEffectiveConfig.TryParse("hostname demo.invalid\nidentityfile C:\\a\nidentityfile C:\\b\nforwardx11 no\nrequesttty auto\nsessiontype default\n");
             Check(gDup is not null && gDup.RequestTty == "auto" && gDup.SessionType == "default" && gDup.Fields == 5, "ssh -G 无关重复键（如 identityfile）不视为歧义：仍解析相关字段（真实输出 7 个 identityfile）");
+            const string direct = "hostname demo.invalid\nforwardx11 no\nrequesttty auto\nsessiontype default\nbatchmode no\ngatewayports no\n";
+            foreach (var option in new[] { "-D 1080", "-D1080", "-D localhost:1080", "-D127.0.0.1:1080", "-D [::1]:1080" })
+            {
+                string command = "ssh " + option + " demo.invalid";
+                var d = C(command, SshEffectiveConfig.TryParse(direct));
+                Check(d.Kind == CommandKind.InteractiveSsh && d.AutoFill && !d.AutoRetry && d.Route == "direct",
+                    "Verified interactive dynamic forward: " + option);
+                Check(!C(command).AutoFill && !C(command, gPlain).AutoFill && !C(command, gJump).AutoFill
+                    && !C(command, SshEffectiveConfig.TryParse(direct + "proxycommand other\n")).AutoFill
+                    && !C(command, SshEffectiveConfig.TryParse(direct.Replace("gatewayports no", "gatewayports yes"))).AutoFill
+                    && !C(command, SshEffectiveConfig.TryParse(direct.Replace("batchmode no", "batchmode yes"))).AutoFill,
+                    "Unverified or indirect dynamic forward requires manual input: " + option);
+            }
             var vOk = C("ssh demo.invalid", Cfg());
             Check(vOk.Kind == CommandKind.InteractiveSsh && vOk.AutoFill && vOk.AutoRetry && vOk.Reason == "interactive-verified" && vOk.Route == "direct", "有效配置验证通过（default/auto/no）→ InteractiveSsh + AutoFill=true + AutoRetry=true（资格候选；实际重试仍过 R1 证据）", $"{vOk.Kind}/{vOk.Reason}/{vOk.Route}");
             var vRem = C("ssh demo.invalid", gRemote);

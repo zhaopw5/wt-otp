@@ -157,13 +157,14 @@ internal sealed class PtyRunner : IDisposable
                     IntPtr.Zero))
                 throw new InvalidOperationException(Native.LastError("UpdateProcThreadAttribute"));
 
-            // Keep the existing console path. The workspace uses the pseudoconsole's own standard handles.
+            // Explicitly request fresh console handles, including when the parent has redirected pipes.
+            // See Microsoft Terminal's ConptyConnection::_LaunchAttachedClient.
             var si = new Native.STARTUPINFOEX
             {
                 lpAttributeList = attributeList,
             };
             si.StartupInfo.cb = Marshal.SizeOf<Native.STARTUPINFOEX>();
-            if (!WorkspaceSize.HasValue) si.StartupInfo.dwFlags = Native.STARTF_USESTDHANDLES;
+            si.StartupInfo.dwFlags = Native.STARTF_USESTDHANDLES;
             si.StartupInfo.hStdInput = IntPtr.Zero;
             si.StartupInfo.hStdOutput = IntPtr.Zero;
             si.StartupInfo.hStdError = IntPtr.Zero;
@@ -193,6 +194,7 @@ internal sealed class PtyRunner : IDisposable
             Native.CloseHandle(hOutWrite);
             hOutWrite = IntPtr.Zero;
 
+            bool released = WorkspaceSize.HasValue && Conpty.TryRelease(_hPC);
             _active = this;
             OnChildStarted?.Invoke();
 
@@ -220,7 +222,12 @@ internal sealed class PtyRunner : IDisposable
             try { OnChildExitedObserved?.Invoke(!WaitFailed, ExitCodeKnown, ExitCodeKnown ? (int)exitCodeOut : 0); } catch { }
 
             // 子进程退了，给输出泵一点时间把最后的画面刷出去。
-            if (WorkspaceSize.HasValue) _closing = true;
+            if (WorkspaceSize.HasValue)
+            {
+                _closing = true;
+                // The output thread must still be draining during close, including the final frame.
+                if (!released && !WaitFailed) CloseConsole();
+            }
             OutputPumpJoined = outThread.Join(1500);
             InputPumpJoined = inThread.Join(500);
             try { OnPumpJoined?.Invoke(OutputPumpJoined, InputPumpJoined); } catch { }
@@ -314,7 +321,7 @@ internal sealed class PtyRunner : IDisposable
             }
             catch (Exception ex)
             {
-                OnLog?.Invoke($"output handler failed: {ex.Message}");
+                OnLog?.Invoke("output handler failed: " + Diag.ErrorSummary(ex));
             }
 
             WriteToStdout(buffer, read);
@@ -504,6 +511,12 @@ internal sealed class PtyRunner : IDisposable
         }
     }
 
+    private void CloseConsole()
+    {
+        var console = Interlocked.Exchange(ref _hPC, IntPtr.Zero);
+        if (console != IntPtr.Zero) Conpty.Close(console);
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -511,11 +524,7 @@ internal sealed class PtyRunner : IDisposable
         _closing = true;
         if (ReferenceEquals(_active, this)) _active = null;
 
-        if (_hPC != IntPtr.Zero)
-        {
-            Conpty.Close(_hPC);
-            _hPC = IntPtr.Zero;
-        }
+        CloseConsole();
         if (_hInWrite != IntPtr.Zero) { Native.CloseHandle(_hInWrite); _hInWrite = IntPtr.Zero; }
         if (_hOutRead != IntPtr.Zero) { Native.CloseHandle(_hOutRead); _hOutRead = IntPtr.Zero; }
         if (_hThread != IntPtr.Zero) { Native.CloseHandle(_hThread); _hThread = IntPtr.Zero; }

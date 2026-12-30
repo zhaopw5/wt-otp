@@ -33,6 +33,8 @@ public sealed class SshEffectiveConfig
     public string? ForwardX11Trusted { get; init; }
     public string? ProxyJump { get; init; }
     public string? ProxyCommand { get; init; }
+    public string? GatewayPorts { get; init; }
+    public string? BatchMode { get; init; }
     public int Fields { get; init; }
 
     /// <summary>
@@ -44,7 +46,7 @@ public sealed class SshEffectiveConfig
         if (string.IsNullOrWhiteSpace(stdout)) return null;
         var relevant = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "remotecommand", "sessiontype", "requesttty", "forwardx11", "forwardx11trusted", "proxyjump", "proxycommand",
+            "remotecommand", "sessiontype", "requesttty", "forwardx11", "forwardx11trusted", "proxyjump", "proxycommand", "gatewayports", "batchmode",
         };
         var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         int count = 0;
@@ -76,6 +78,8 @@ public sealed class SshEffectiveConfig
             ForwardX11Trusted = G("forwardx11trusted"),
             ProxyJump = G("proxyjump"),
             ProxyCommand = G("proxycommand"),
+            GatewayPorts = G("gatewayports"),
+            BatchMode = G("batchmode"),
             Fields = count,
         };
     }
@@ -180,19 +184,9 @@ public static class SshCommandLine
     }
 }
 
-/// <summary>
-/// R2 严格命令分类：只认可已验证的有限结构；任何未知/无法确定 → OneShot（不删参数、不猜）。
-/// 规则（argv 层）：
-///   · 非选项 token：第一个是 destination；再出现非选项（除 `--` 后唯一 destination）→ 远程命令 → OneShot；
-///   · 允许的选项：无值 `-v` `-vv` `-q` `-4` `-6` `-C` `-a` `-A`；带值 `-J -p -l -i -F -o`（值可分离或 `-oVALUE`）；
-///   · 其余（`-L -R -D -W -N -T -n -f -X -Y -O -S -c -m -b -B -w -Q -E -e …` 及任何组合短选项如 `-NT`、未知选项）→ OneShot；
-///   · `-o` 键：只接受安全键白名单；`RemoteCommand`（非空非 none）/ `SessionType≠shell,default` / `RequestTTY=no|false` /
-///     `ForwardX11=yes` / `ForwardX11Trusted=yes` / `LocalForward` / `RemoteForward` / `DynamicForward` / `ControlMaster≠no` /
-///     `ControlPath` / `ControlPersist` / `BatchMode=yes` / `LocalCommand` / `PermitLocalCommand=yes` → OneShot；未知键 → OneShot。
-/// 有效配置层（ssh -G 的字段）：remotecommand / sessiontype / requesttty / forwardx11(trusted) 非交互 → OneShot；
-///   proxyjump 非空 → Route=jump；无有效配置（cfg==null）→ Kind=InteractiveSsh、AutoFill=false、AutoRetry=false（只保留手动连接）；
-///   跳板 / ProxyCommand（多跳，最终目标与提示来源需 06 单独判断）在 R2 阶段也只保留手动连接（不自动填充、不自动重试）。
-/// </summary>
+/// <summary>Apply the argument and effective configuration checks separately.
+/// Only eligible direct interactive shells can use automatic input. Dynamic
+/// forwarding requires an additional check for a local-only listener.</summary>
 public static class SshClassifier
 {
     private static readonly HashSet<string> NoArgOk = new(StringComparer.Ordinal) { "-v", "-vv", "-q", "-4", "-6", "-C", "-a", "-A" };
@@ -217,6 +211,22 @@ public static class SshClassifier
         "PubkeyAcceptedAlgorithms", "PubkeyAcceptedKeyTypes", "BindAddress", "BindInterface", "EscapeChar",
     };
 
+    // A local dynamic forward can accompany a normal interactive shell. Do not
+    // broaden the eligible set to wildcard binds, remote jobs or tunnel-only sessions.
+    private static bool LocalDynamicForward(string value)
+    {
+        int colon = value.LastIndexOf(':');
+        if (colon >= 0)
+        {
+            string bind = value[..colon];
+            if (bind != "127.0.0.1" && bind != "[::1]" && !bind.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        var port = value.AsSpan(colon + 1);
+        return port.Length is >= 1 and <= 5 && int.TryParse(port, System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out int n) && n is >= 1 and <= 65535;
+    }
+
     private static CommandDecision One(string reason, string route = "unknown") => new() { Kind = CommandKind.OneShot, AutoFill = false, AutoRetry = false, Reason = reason, Route = route };
 
     /// <summary>完整分类：argv 规则 + 可选有效配置（cfg=null 表示未知配置 → 只保留手动连接，不自动填充/重试）。</summary>
@@ -228,6 +238,7 @@ public static class SshClassifier
 
         string route = "unknown";
         bool destSeen = false;
+        bool dynamicForward = false;
         for (int i = 0; i < spec.Args.Count; i++)
         {
             var t = spec.Args[i];
@@ -244,6 +255,14 @@ public static class SshClassifier
             }
             if (!destSeen && t.Length > 1 && t[0] == '-')
             {
+                if (t.StartsWith("-D", StringComparison.Ordinal))
+                {
+                    if (t == "-D" && i + 1 >= spec.Args.Count) return One("missing-option-value", route);
+                    string value = t == "-D" ? spec.Args[++i] : t[2..];
+                    if (!LocalDynamicForward(value)) return One("unsupported-dynamic-bind", route);
+                    dynamicForward = true;
+                    continue;
+                }
                 if (t.StartsWith("-o") && t.Length > 2) { var bad = CheckO(t[2..], ref route); if (bad is not null) return One(bad, route); continue; }
                 if (t == "-J" || t == "-p" || t == "-l" || t == "-i" || t == "-F" || t == "-o")
                 {
@@ -257,7 +276,7 @@ public static class SshClassifier
                     continue;
                 }
                 if (NoArgOk.Contains(t)) continue;
-                return One("unsupported-option", route);   // 组合短选项（-NT 等）、-L/-R/-D/-W/-N/-T/-n/-f/-X…
+                return One("unsupported-option", route);
             }
             if (!destSeen) { if (t.Length == 0) return One("empty-destination", route); destSeen = true; continue; }
             return One("remote-command", route);
@@ -290,6 +309,14 @@ public static class SshClassifier
         // 多跳 / 代理命令：有效配置本身合法，但提示来自哪一跳、最终目标是谁需 06 单独判断 → 本轮只保留手动连接。
         if (route is "jump" or "proxy-command")
             return new CommandDecision { Kind = CommandKind.InteractiveSsh, AutoFill = false, AutoRetry = false, Reason = route == "jump" ? "jump-manual" : "proxy-command-manual", Route = route };
+        if (dynamicForward)
+        {
+            bool verified = cfg.GatewayPorts is "no" or "false" && cfg.BatchMode is "no" or "false"
+                && st is "default" or "shell" && rt is "auto" or "yes" or "true" or "force"
+                && f11 is "no" or "false";
+            return new CommandDecision { Kind = CommandKind.InteractiveSsh, AutoFill = verified, AutoRetry = false,
+                Reason = verified ? "dynamic-interactive" : "dynamic-manual", Route = route };
+        }
         return new CommandDecision { Kind = CommandKind.InteractiveSsh, AutoFill = true, AutoRetry = true, Reason = "interactive-verified", Route = route };
     }
 

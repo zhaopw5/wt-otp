@@ -131,13 +131,23 @@ function render() {
   for (const [id, item] of tabs) item.pane.hidden = id !== active;
   if (!tab) { desk(); return; }
   $('.bar .dot').className = 'dot ' + tab.state;
-  text('#state', label(tab.state));
-  $('#paste').disabled = tab.ended;
+  const manual = tab.mode === 'manual' && tab.state === 'running';
+  text('#state', label(manual ? 'manual' : tab.state));
+  $('#pending').hidden = tab.ended || (tab.visible && tab.state !== 'checking');
+  text('#pending span', label(tab.state === 'checking' ? 'checking' : 'pending'));
+  $('#paste').disabled = tab.ended || tab.state === 'checking';
   text('#disconnect span', label(tab.ended ? 'close' : 'disconnect'));
   $('.exit').hidden = !tab.ended;
   if (tab.ended) {
-    const message = label(tab.reason || (tab.code === 0 ? 'complete' : 'exitFailure'));
+    let message = label(tab.reason || (tab.code === 0 ? 'complete' : 'exitFailure'));
+    if (!tab.reason && tab.code !== 0) {
+      const hint = labels['hint' + tab.hint];
+      if (hint) message = label('exitCode') + ' ' + hint;
+      if (tab.check && tab.check !== 'not-run' && tab.check !== 'cancelled' && (tab.hint === 'NoText' || tab.check !== 'passed'))
+        message += ' ' + label(tab.check === 'passed' ? 'checkPassed' : 'checkFailed');
+    }
     text('#detail', message.replace('{0}', tab.code));
+    $('#diagnostics').hidden = !tab.report || tab.state !== 'failed';
     $('#retry').hidden = !profiles.some(p => p.name === tab.name && p.canConnect);
   }
   fit();
@@ -213,7 +223,15 @@ function receive({data: m}) {
     case 'paste':
       if (active === m.id && !tab.ended) { tab.term.focus(); tab.term.paste(m.data); }
       return;
+    case 'checking':
+      tab.state = 'checking';
+      tab.term.options.disableStdin = true;
+      break;
+    case 'visible':
+      tab.visible = true;
+      break;
     case 'running':
+      tab.mode = m.mode;
       tab.state = 'running';
       break;
     case 'exit':
@@ -222,6 +240,9 @@ function receive({data: m}) {
       tab.state = m.code === 0 && !m.reason ? 'ended' : 'failed';
       tab.reason = m.reason;
       tab.code = m.code;
+      tab.hint = m.hint;
+      tab.check = m.check;
+      tab.report = m.report;
       break;
     case 'closed': {
       const ids = [...tabs.keys()];
@@ -246,6 +267,10 @@ $('#filter').onkeydown = e => { if (e.key === 'Enter') $('#list button')?.click(
 $('#copy').onclick = () => { copy(); tabs.get(active)?.term.focus(); };
 $('#paste').onclick = paste;
 $('#disconnect').onclick = () => post('close', {id: active});
+$('#diagnostics').onclick = () => {
+  const report = tabs.get(active)?.report;
+  if (report) post('copy', {data: report});
+};
 $('#retry').onclick = () => post('connect', {name: tabs.get(active).name});
 document.querySelectorAll('[data-action]').forEach(el => {
   el.onclick = () => post(el.dataset.action, {name: selected});

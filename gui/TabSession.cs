@@ -13,7 +13,11 @@ internal sealed class TabSession(string name, string directory, Action<object> s
     private readonly SemaphoreSlim _credits = new(16, 16);
     private readonly Channel<byte[]> _input = Channel.CreateBounded<byte[]>(128);
     private string _reason = "";
-    private bool _started;
+    private bool _started, _visible;
+    private TerminalHint _hint, _errorHint;
+    private bool _unexpectedError;
+    private string _mode = "unknown", _check = "not-run";
+    private long _received;
 
     public async Task RunAsync(int columns, int rows)
     {
@@ -33,6 +37,14 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             exit = _worker.ExitCode;
             _input.Writer.TryComplete();
             await Task.WhenAll(output, status, writer);
+            if (_hint is TerminalHint.None or TerminalHint.NoText && _errorHint != TerminalHint.None)
+                _hint = _errorHint;
+            if (exit == 255 && !_visible && _reason.Length == 0 && !_stop.IsCancellationRequested)
+            {
+                send(new { type = "checking", id = Id });
+                _check = await WorkspaceProtocol.CheckAsync(directory, _stop.Token);
+                if (_hint == TerminalHint.None) _hint = TerminalHint.NoText;
+            }
         }
         catch (Exception ex)
         {
@@ -48,7 +60,10 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             _credits.Dispose();
             _stop.Dispose();
             finished(Id);
-            send(new { type = "exit", id = Id, code = exit, reason = _reason });
+            string report = $"version={typeof(WorkspaceProtocol).Assembly.GetName().Version} session={Id} exit={exit} mode={_mode} receivedBytes={_received} visibleText={_visible} extraStderr={_unexpectedError} hint={_hint} localCheck={_check} worker={(_reason.Length > 0 ? _reason : "started")}";
+            if (exit != 0) Log.Info("gui", report);
+            send(new { type = "exit", id = Id, code = exit, reason = _reason,
+                hint = _hint.ToString(), check = _check, report });
         }
     }
 
@@ -110,6 +125,7 @@ internal sealed class TabSession(string name, string directory, Action<object> s
                 await _credits.WaitAsync(_stop.Token);
                 int n = await stream.ReadAsync(buffer, _stop.Token);
                 if (n == 0) return;
+                _received += n;
                 send(new { type = "data", id = Id, data = Convert.ToBase64String(buffer, 0, n) });
             }
         }
@@ -125,10 +141,26 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             {
                 switch (line)
                 {
-                    case WorkspaceProtocol.Ready: send(new { type = "running", id = Id }); break;
+                    case WorkspaceProtocol.Automatic: _mode = "automatic"; break;
+                    case WorkspaceProtocol.Manual: _mode = "manual"; break;
+                    case WorkspaceProtocol.Ready: send(new { type = "running", id = Id, mode = _mode }); break;
+                    case WorkspaceProtocol.Visible:
+                        _visible = true;
+                        send(new { type = "visible", id = Id });
+                        break;
+                    case string value when value.StartsWith(WorkspaceProtocol.HintPrefix, StringComparison.Ordinal):
+                        if (Enum.TryParse<TerminalHint>(value[WorkspaceProtocol.HintPrefix.Length..], out var hint)
+                            && Enum.IsDefined(hint)) _hint = hint;
+                        break;
                     case WorkspaceProtocol.Refused: _reason = "unsupported"; break;
                     case "wtop:client-missing": _reason = "missingClient"; break;
                     case "wtop:worker-start-failed": _reason = "startFailed"; break;
+                    default:
+                        // Preserve only the category if a client writes outside the terminal.
+                        _unexpectedError = true;
+                        var fallback = WorkspaceProtocol.ErrorHint(line);
+                        if (fallback != TerminalHint.None) _errorHint = fallback;
+                        break;
                 }
             }
         }

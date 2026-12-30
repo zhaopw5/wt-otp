@@ -6,11 +6,40 @@ using Wtop.Gui;
 if (Path.GetFileName(Environment.ProcessPath) == "ssh.exe" && Environment.GetEnvironmentVariable("WORKSPACE_CHECK_ROOT") is { } scratch)
     return WindowsChecks.RunLocalClient(scratch, args);
 
+if (args.FirstOrDefault() == "--workspace-check-v1")
+{
+    using var input = Console.OpenStandardInput();
+    var data = WorkspaceProtocol.Read(input).Data!;
+    if (Encoding.UTF8.GetString(data) != "probe-input\r") return 43;
+    Console.Write("probe-standard-output\r\nprobe-standard-error\r\n");
+    return 0;
+}
+
 if (args.FirstOrDefault() == WorkspaceProtocol.Verb)
 {
     // This disposable worker only echoes framed test data. It cannot access a real profile.
     if (args.Length != 5 || Environment.GetEnvironmentVariable("WT_SESSION") != null) return 9;
+    Console.Error.WriteLine(WorkspaceProtocol.Automatic);
     Console.Error.WriteLine(WorkspaceProtocol.Ready);
+    if (args[2] == "blank")
+    {
+        Console.Write("\x1b[2J\x1b[H");
+        Console.Error.WriteLine(WorkspaceProtocol.HintPrefix + "NoText");
+        return 255;
+    }
+    if (args[2] == "stderr")
+    {
+        Console.Error.WriteLine("ssh: Could not resolve hostname private-host.invalid: marker");
+        Console.Error.WriteLine(WorkspaceProtocol.HintPrefix + "NoText");
+        return 255;
+    }
+    if (args[2] == "refused")
+    {
+        Console.Error.WriteLine(WorkspaceProtocol.Visible);
+        Console.Error.WriteLine(WorkspaceProtocol.HintPrefix + "Refused");
+        Console.Write("demo-private-marker: Connection refused");
+        return 255;
+    }
     using var input = Console.OpenStandardInput();
     for (;;)
     {
@@ -95,6 +124,20 @@ try
         }
         finally { if (!tab.Task.IsCompleted) tab.Session.Stop(); }
     }
+    var blank = new EchoSession("blank", home);
+    await blank.Task.WaitAsync(TimeSpan.FromSeconds(12));
+    Check(blank.Exit == 255 && blank.Report.Contains("hint=NoText") && blank.Report.Contains("localCheck=passed")
+        && blank.Report.Contains("visibleText=False"), "blank exit runs a local check");
+    var stderr = new EchoSession("stderr", home);
+    await stderr.Task.WaitAsync(TimeSpan.FromSeconds(12));
+    Check(stderr.Exit == 255 && stderr.Report.Contains("hint=UnknownHost") && stderr.Report.Contains("extraStderr=True")
+        && !stderr.Report.Contains("private-host") && !stderr.Report.Contains("marker"), "redacted stderr fallback");
+    var refused = new EchoSession("refused", home);
+    await refused.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Check(refused.Exit == 255 && refused.Report.Contains("hint=Refused") && refused.Report.Contains("localCheck=not-run"),
+        "visible failure does not retry or probe");
+    Check(!refused.Report.Contains("demo-private-marker") && refused.Report.Contains("mode=automatic"),
+        "safe copy report excludes terminal text");
     foreach (bool terminalFirst in new[] { true, false })
     {
         string file = Path.Combine(home, "fake-history-" + terminalFirst);
@@ -158,6 +201,7 @@ sealed class EchoSession
     public readonly TabSession Session;
     public readonly Task Task;
     public int Exit;
+    public string Report = "";
     private readonly MemoryStream _buffer = new();
 
     public EchoSession(string name, string home)
@@ -186,7 +230,10 @@ sealed class EchoSession
         switch (data.GetProperty("type").GetString())
         {
             case "running": Ready.TrySetResult(); break;
-            case "exit": Exit = data.GetProperty("code").GetInt32(); break;
+            case "exit":
+                Exit = data.GetProperty("code").GetInt32();
+                Report = data.GetProperty("report").GetString()!;
+                break;
             case "data":
                 lock (_buffer) _buffer.Write(data.GetProperty("data").GetBytesFromBase64());
                 Session.Acknowledge();

@@ -7,8 +7,17 @@ namespace Wtop;
 /// <summary>One private pipe pair per window tab. No shell command line is built by the UI.</summary>
 public static class WorkspaceProtocol
 {
+    internal const string CheckVerb = "--workspace-check-v1";
+    internal const string EchoVerb = "--console-echo-v1";
+    internal const string InputMarker = "probe-input";
+    internal const string NormalMarker = "probe-standard-output";
+    internal const string ErrorMarker = "probe-standard-error";
     public const string Verb = "--workspace-v1";
     public const int MaxInput = 64 * 1024;
+    public const string Visible = "wtop:visible-output";
+    public const string Automatic = "wtop:automatic";
+    public const string Manual = "wtop:manual";
+    public const string HintPrefix = "wtop:hint:";
     public const string Ready = "wtop:pty-ready";
     public const string Refused = "wtop:unsupported-command";
 
@@ -30,6 +39,49 @@ public static class WorkspaceProtocol
         start.Environment["WTOP_HOME"] = Path.GetFullPath(ProfileStore.HomeDir);
         start.Environment["WTOP_RECONNECT"] = "0";
         return start;
+    }
+
+    // An isolated, bounded, local check. It uses the workspace pipe and pseudoconsole
+    // with a built-in echo client. No profile is loaded and no SSH process is started.
+    public static async Task<string> CheckAsync(string directory, CancellationToken stop)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(TimeSpan.FromSeconds(7));
+        var token = deadline.Token;
+        using var worker = new Process();
+        bool started = false;
+        try
+        {
+            worker.StartInfo = StartInfo(directory, Diag.NewSessionId(), "probe", 100, 30);
+            worker.StartInfo.ArgumentList[0] = CheckVerb;
+            if (!(started = worker.Start())) return "start-failed";
+            var output = worker.StandardOutput.ReadToEndAsync(token);
+            var status = worker.StandardError.ReadToEndAsync(token);
+            await worker.StandardInput.BaseStream.WriteAsync(Input(Encoding.UTF8.GetBytes(InputMarker + "\r")), token);
+            await worker.WaitForExitAsync(token);
+            var text = await output.WaitAsync(token);
+            await status.WaitAsync(token);
+            if (worker.ExitCode == 42) return "redirected";
+            if (!text.Contains(NormalMarker) || !text.Contains(ErrorMarker)) return "output-failed";
+            return worker.ExitCode == 0 ? "passed" : "input-failed";
+        }
+        catch (OperationCanceledException) { return stop.IsCancellationRequested ? "cancelled" : "timeout"; }
+        catch (Exception ex)
+        {
+            Log.Error("gui", "local terminal check: " + Diag.ErrorSummary(ex));
+            return "start-failed";
+        }
+        finally
+        {
+            try { if (started && !worker.HasExited) worker.Kill(); }
+            catch (Exception ex) { Log.Warn("gui", "terminal check cleanup: " + Diag.ErrorSummary(ex)); }
+        }
+    }
+
+    public static TerminalHint ErrorHint(string line)
+    {
+        string text = Program.CleanLine(line);
+        return TerminalEvidence.Identify(text, Program.ClassifyTransportFault(text));
     }
 
     public static bool ValidSize(int cols, int rows) => cols is >= 2 and <= 512 && rows is >= 1 and <= 240;

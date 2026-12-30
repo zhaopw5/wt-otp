@@ -18,7 +18,7 @@ internal sealed class MainForm : Form
         _openNew = openNew;
         _connect = connectName;
         _edit = editName;
-        Text = "wt-otp";
+        Text = "wt-otp  " + typeof(MainForm).Assembly.GetName().Version;
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;

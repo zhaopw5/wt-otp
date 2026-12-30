@@ -108,7 +108,12 @@ section { margin-top: clamp(30px, 7vh, 65px) }
 #panes { position: relative; flex: 1; min-height: 0; overflow: hidden }
 .pane { position: absolute; inset: 11px 6px 7px 13px }
 .exit { gap: 16px; padding: 12px 16px; justify-content: space-between }
-.exit p { overflow-wrap: anywhere }
+#pending { display: flex; align-items: center; gap: 9px; position: absolute; z-index: 3; left: 14px; right: 14px; bottom: 16px; color: #abc6d6; font-size: 13px; pointer-events: none }
+#pending svg { color: #8fdfcb }
+.exit { flex-wrap: wrap; gap: 10px; max-height: 46%; overflow: auto }
+.exit p { flex: 1 1 265px; overflow-wrap: anywhere }
+#diagnostics { background: #2b4254 }
+#diagnostics:hover { background: #344e63 }
 #notice { position: absolute; left: 50%; bottom: 24px; transform: translateX(-50%); color: white; background: #214c4a; padding: 10px 18px; border-radius: 8px; box-shadow: 0 4px 14px #10293622; z-index: 20; pointer-events: none; width: max-content; max-width: 90% }
 @media (max-width: 960px), (max-height: 590px) {
   .inner { width: 90%; padding-top: 28px }
