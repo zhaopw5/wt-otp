@@ -253,7 +253,34 @@ public static class ProfileStore
         if (!File.Exists(path))
             throw new FileNotFoundException($"profile '{name}' not found");
 
-        var sealedBytes = File.ReadAllBytes(path);
+        return Decrypt(File.ReadAllBytes(path));
+    }
+
+    // Only import a locally decryptable file with a matching name, never replace an existing profile.
+    public static string Import(string path)
+    {
+        string name = Path.GetFileNameWithoutExtension(path);
+        if (!IsValidName(name) || !Path.GetExtension(path).Equals(".bin", StringComparison.OrdinalIgnoreCase)
+            || new FileInfo(path).Length > 1_048_576)
+            throw new InvalidDataException("Invalid profile file");
+        byte[] bytes = File.ReadAllBytes(path);
+        var profile = Decrypt(bytes);
+        if (!string.Equals(profile.Name, name, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Mismatched profile");
+        Directory.CreateDirectory(ProfilesDir);
+        string temp = Path.Combine(ProfilesDir, Path.GetRandomFileName());
+        try
+        {
+            using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                file.Write(bytes);
+            File.Move(temp, PathFor(name), overwrite: false);
+        }
+        finally { File.Delete(temp); }
+        return name;
+    }
+
+    private static Profile Decrypt(byte[] sealedBytes)
+    {
         var json = Dpapi.Unprotect(sealedBytes);
         try
         {

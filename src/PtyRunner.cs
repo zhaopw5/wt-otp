@@ -85,12 +85,24 @@ internal sealed class PtyRunner : IDisposable
         DisposeError = Diag.ErrorSummary(ex);
     }
 
+    public (int Columns, int Rows)? WorkspaceSize { get; init; }
+    private volatile int _pendingSize;
+    private volatile bool _pipeClosed;
+
     public int Run(string commandLine, int pollMs = 200)
     {
         if (string.IsNullOrWhiteSpace(commandLine))
             throw new ArgumentException("empty command line");
 
-        EnterRawMode();
+        if (WorkspaceSize is { } dimensions)
+        {
+            _consoleIn = Native.GetStdHandle(Native.STD_INPUT_HANDLE);
+            _consoleOut = Native.GetStdHandle(Native.STD_OUTPUT_HANDLE);
+            _cols = (short)dimensions.Columns;
+            _rows = (short)dimensions.Rows;
+            pollMs = 60;
+        }
+        else EnterRawMode();
 
         IntPtr hInRead = IntPtr.Zero;
         IntPtr hOutWrite = IntPtr.Zero;
@@ -145,15 +157,13 @@ internal sealed class PtyRunner : IDisposable
                     IntPtr.Zero))
                 throw new InvalidOperationException(Native.LastError("UpdateProcThreadAttribute"));
 
-            // STARTF_USESTDHANDLES + 三个空句柄：让子进程用伪终端分配的控制台句柄，
-            // 而不是继承我们自己的 stdin/stdout（否则子进程输出会绕过伪终端，
-            // 我们既看不到提示语，也没法把码喂进去）。Windows Terminal 也是这么做的。
+            // Keep the existing console path. The workspace uses the pseudoconsole's own standard handles.
             var si = new Native.STARTUPINFOEX
             {
                 lpAttributeList = attributeList,
             };
             si.StartupInfo.cb = Marshal.SizeOf<Native.STARTUPINFOEX>();
-            si.StartupInfo.dwFlags = Native.STARTF_USESTDHANDLES;
+            if (!WorkspaceSize.HasValue) si.StartupInfo.dwFlags = Native.STARTF_USESTDHANDLES;
             si.StartupInfo.hStdInput = IntPtr.Zero;
             si.StartupInfo.hStdOutput = IntPtr.Zero;
             si.StartupInfo.hStdError = IntPtr.Zero;
@@ -187,13 +197,19 @@ internal sealed class PtyRunner : IDisposable
             OnChildStarted?.Invoke();
 
             var outThread = new Thread(OutputPump) { IsBackground = true, Name = "wtop-out" };
-            var inThread = new Thread(InputPump) { IsBackground = true, Name = "wtop-in" };
+            var inThread = new Thread(WorkspaceSize.HasValue ? WorkspaceInputPump : InputPump) { IsBackground = true, Name = "wtop-in" };
             outThread.Start();
             inThread.Start();
 
             uint waitResult;
             while ((waitResult = Native.WaitForSingleObject(_hProcess, (uint)pollMs)) == Native.WAIT_TIMEOUT)
             {
+                if (_pipeClosed)
+                {
+                    Native.TerminateProcess(_hProcess,130);
+                    waitResult = Native.WaitForSingleObject(_hProcess,1000);
+                    break;
+                }
                 SyncResize();
             }
             // WAIT_OBJECT_0(0) 才是“子进程已退出”；WAIT_FAILED(0xFFFFFFFF) 或其它值 → 等待失败（本地错误，不按退出码处理）。
@@ -204,6 +220,7 @@ internal sealed class PtyRunner : IDisposable
             try { OnChildExitedObserved?.Invoke(!WaitFailed, ExitCodeKnown, ExitCodeKnown ? (int)exitCodeOut : 0); } catch { }
 
             // 子进程退了，给输出泵一点时间把最后的画面刷出去。
+            if (WorkspaceSize.HasValue) _closing = true;
             OutputPumpJoined = outThread.Join(1500);
             InputPumpJoined = inThread.Join(500);
             try { OnPumpJoined?.Invoke(OutputPumpJoined, InputPumpJoined); } catch { }
@@ -219,7 +236,7 @@ internal sealed class PtyRunner : IDisposable
             if (attributeList != IntPtr.Zero) Marshal.FreeHGlobal(attributeList);
             if (attributeListSizePtr != IntPtr.Zero) Marshal.FreeHGlobal(attributeListSizePtr);
 
-            RestoreConsoleMode();
+            if (!WorkspaceSize.HasValue) RestoreConsoleMode();
         }
     }
 
@@ -304,6 +321,37 @@ internal sealed class PtyRunner : IDisposable
         }
     }
 
+    private void WorkspaceInputPump()
+    {
+        try
+        {
+            using var input = Console.OpenStandardInput();
+            while (!_closing)
+            {
+                if (!Native.PeekNamedPipe(_consoleIn,IntPtr.Zero,0,IntPtr.Zero,out var available,IntPtr.Zero))
+                    break;
+                if (available == 0) { Thread.Sleep(12); continue; }
+                var frame = WorkspaceProtocol.Read(input);
+                if (frame.Data is null)
+                {
+                    _pendingSize = frame.Columns << 16 | frame.Rows;
+                    continue;
+                }
+                UserInputSeen = true;
+                if (!WriteInput(frame.Data).IsComplete) { InputReadFailed = true; break; }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ObjectDisposedException)
+        {
+            InputReadFailed = !_closing;
+        }
+        finally
+        {
+            _pipeClosed = true;
+            SignalInputEnded(InputReadFailed ? "read-failed" : "eof");
+        }
+    }
+
     private void InputPump()
     {
         var buffer = new byte[4096];
@@ -363,7 +411,11 @@ internal sealed class PtyRunner : IDisposable
                     ok = Native.WriteFile(_consoleOut, rest, rest.Length, out written, IntPtr.Zero);
                 }
 
-                if (!ok || written <= 0) return;
+                if (!ok || written <= 0)
+                {
+                    if (WorkspaceSize.HasValue) _pipeClosed = true;
+                    return;
+                }
                 offset += written;
             }
         }
@@ -371,6 +423,9 @@ internal sealed class PtyRunner : IDisposable
 
     private (short cols, short rows) QueryConsoleSize()
     {
+        int request = _pendingSize;
+        if (WorkspaceSize.HasValue && request != 0)
+            return ((short)(request >> 16),(short)(request & 0xffff));
         if (_hasConsoleOut && Native.GetConsoleScreenBufferInfo(_consoleOut, out var info))
         {
             short c = (short)(info.srWindow.Right - info.srWindow.Left + 1);

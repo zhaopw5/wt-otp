@@ -1,0 +1,196 @@
+using System.Text;
+using System.Text.Json;
+using Wtop;
+using Wtop.Gui;
+
+if (Path.GetFileName(Environment.ProcessPath) == "ssh.exe" && Environment.GetEnvironmentVariable("WORKSPACE_CHECK_ROOT") is { } scratch)
+    return WindowsChecks.RunLocalClient(scratch, args);
+
+if (args.FirstOrDefault() == WorkspaceProtocol.Verb)
+{
+    // This disposable worker only echoes framed test data. It cannot access a real profile.
+    if (args.Length != 5 || Environment.GetEnvironmentVariable("WT_SESSION") != null) return 9;
+    Console.Error.WriteLine(WorkspaceProtocol.Ready);
+    using var input = Console.OpenStandardInput();
+    for (;;)
+    {
+        var frame = WorkspaceProtocol.Read(input);
+        if (frame.Data == null) continue;
+        string line = Encoding.UTF8.GetString(frame.Data);
+        if (line == "exit") return 23;
+        Console.Write(args[2] + ":" + line);
+        Console.Out.Flush();
+    }
+}
+
+int total = 0;
+void Check(bool value, string message)
+{
+    if (!value) throw new InvalidOperationException(message);
+    total++;
+}
+
+void Reject<T>(Action action) where T : Exception
+{
+    try { action(); }
+    catch (T) { total++; return; }
+    throw new InvalidOperationException("Expected " + typeof(T).Name);
+}
+
+var home = Directory.CreateTempSubdirectory("workspace-tests-").FullName;
+try
+{
+    Environment.SetEnvironmentVariable("WTOP_HOME", Path.Combine(home, "data"));
+    Environment.SetEnvironmentVariable("WT_SESSION", "unrelated-window");
+    Environment.SetEnvironmentVariable("WT_PROFILE_ID", "unrelated-profile");
+    Environment.SetEnvironmentVariable("WTOP_DIAG", "0");
+    var info = WorkspaceProtocol.StartInfo(home, "s-test", "--name", 82, 24);
+    Check(info.FileName == Path.Combine(home, "wtop.exe"), "worker path");
+    Check(!info.UseShellExecute && info.CreateNoWindow, "no shared window");
+    Check(info.RedirectStandardInput && info.RedirectStandardError && info.RedirectStandardOutput,
+        "all standard handles must be redirected");
+    Check(info.ArgumentList.SequenceEqual(new[] { WorkspaceProtocol.Verb, "s-test", "--name", "82", "24" }),
+        "separate arguments");
+    Check(!info.Environment.ContainsKey("WT_SESSION") && !info.Environment.ContainsKey("WT_PROFILE_ID"),
+        "Terminal identifiers must not leak into child sessions");
+    Check(Environment.GetEnvironmentVariable("WT_SESSION") == "unrelated-window", "parent environment unchanged");
+    Reject<ArgumentException>(() => WorkspaceProtocol.StartInfo(home, "s-test", "../bad", 80, 25));
+    Reject<ArgumentException>(() => WorkspaceProtocol.StartInfo(home, "s/test", "good", 80, 25));
+    foreach (string command in new[] { "pwsh -NoProfile", "wt -w 0", "powershell.exe", "cmd /c echo",
+        "ssh", "ssh \"broken", "./ssh.exe alias", "ssh.cmd example.invalid" })
+        Check(!WorkspaceProtocol.IsSsh(SshCommandLine.TryParse(command)), "refuse " + command);
+    Check(WorkspaceProtocol.IsSsh(SshCommandLine.TryParse("ssh -p 2222 user@host")), "ssh accepted");
+    Check(WorkspaceProtocol.IsSsh(SshCommandLine.TryParse("SSH.EXE alias")), "Windows case folding");
+    var payload = Encoding.UTF8.GetBytes("\u2603\r\n\u001b[A\0");
+    using var frames = new SingleByteReader([..WorkspaceProtocol.Input(payload), ..WorkspaceProtocol.Resize(89, 42)]);
+    Check(WorkspaceProtocol.Read(frames).Data!.SequenceEqual(payload), "partial reads and binary data");
+    Check(WorkspaceProtocol.Read(frames) == (null, 89, 42), "partial resize frame");
+    Reject<EndOfStreamException>(() => WorkspaceProtocol.Read(new MemoryStream([1,0,0,0])));
+    Reject<InvalidDataException>(() => WorkspaceProtocol.Read(new MemoryStream([0,0,2,0])));
+    Reject<InvalidDataException>(() => WorkspaceProtocol.Read(new MemoryStream([255,255,255,255])));
+    Reject<InvalidDataException>(() => WorkspaceProtocol.Read(new MemoryStream(new byte[8])));
+    Reject<ArgumentOutOfRangeException>(() => WorkspaceProtocol.Resize(513, 10));
+    Reject<ArgumentOutOfRangeException>(() => WorkspaceProtocol.Input(new byte[65537]));
+
+    foreach (var file in new[]{"WorkspaceChecks.dll","WorkspaceChecks.runtimeconfig.json","WorkspaceChecks.deps.json","wtop.dll"})
+        File.Copy(Path.Combine(AppContext.BaseDirectory, file), Path.Combine(home, file));
+    var host = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "WorkspaceChecks.exe" : "WorkspaceChecks");
+    File.Copy(host, Path.Combine(home, "wtop.exe"));
+    if (args is ["--coexist"])
+    {
+        // Let a terminal integration harness choose which application starts first.
+        var tab = new EchoSession("probe", home);
+        try
+        {
+            await tab.Ready.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Console.WriteLine("READY");
+            if (Console.ReadLine() != "check") return 1;
+            tab.Write("ping");
+            Check(await tab.Expect("probe:ping"), "worker channel while PowerShell is active");
+            tab.Write("exit");
+            await tab.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Check(tab.Exit == 23, "worker exited normally");
+            Console.WriteLine("PASS");
+            return 0;
+        }
+        finally { if (!tab.Task.IsCompleted) tab.Session.Stop(); }
+    }
+    foreach (bool terminalFirst in new[] { true, false })
+    {
+        string file = Path.Combine(home, "fake-history-" + terminalFirst);
+        File.WriteAllText(file, "unchanged");
+        using var before = terminalFirst ? File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null;
+        var first = new EchoSession("first", home);
+        var second = new EchoSession("second", home);
+        try
+        {
+            await Task.WhenAll(first.Ready.Task, second.Ready.Task).WaitAsync(TimeSpan.FromSeconds(10));
+            using var after = terminalFirst ? null : File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            var history = (before ?? after)!;
+            Check(history.CanWrite && history.CanRead, "independent file still open");
+            first.Session.Enqueue(WorkspaceProtocol.Resize(147, 42));
+            first.Write("A");
+            second.Write("B");
+            Check(await first.Expect("first:A") && await second.Expect("second:B"), "isolated channels");
+            first.Session.Stop();
+            await first.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            second.Write("C");
+            Check(await second.Expect("second:Bsecond:C"), "other session survives close");
+            second.Write("exit");
+            await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Check(second.Exit == 23, "actual process exit code");
+            using var reader = new StreamReader(history);
+            Check(reader.ReadToEnd() == "unchanged", "unrelated file unchanged");
+        }
+        finally
+        {
+            if (!first.Task.IsCompleted) first.Session.Stop();
+            if (!second.Task.IsCompleted) second.Session.Stop();
+        }
+    }
+    Console.WriteLine($"PASS {total} workspace checks using isolated worker processes");
+    if (args is ["--windows", var binaries])
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows desktop required");
+        await WindowsChecks.RunAsync(home, Path.GetFullPath(binaries));
+    }
+    return 0;
+}
+finally
+{
+    // WebView2 may need a moment to release its temporary browser profile after a simulated crash.
+    for (int i = 0; ; i++)
+    {
+        try { Directory.Delete(home, true); break; }
+        catch (IOException) when (i < 40) { await Task.Delay(250); }
+        catch (UnauthorizedAccessException) when (i < 40) { await Task.Delay(250); }
+    }
+}
+
+sealed class SingleByteReader(byte[] bytes) : MemoryStream(bytes)
+{
+    public override int Read(Span<byte> buffer) => base.Read(buffer[..Math.Min(buffer.Length, 1)]);
+}
+
+sealed class EchoSession
+{
+    public readonly TaskCompletionSource Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public readonly TabSession Session;
+    public readonly Task Task;
+    public int Exit;
+    private readonly MemoryStream _buffer = new();
+
+    public EchoSession(string name, string home)
+    {
+        Session = new(name, home, Receive, _ => {});
+        Task = Session.RunAsync(100, 30);
+    }
+
+    public void Write(string text) => Session.Enqueue(WorkspaceProtocol.Input(Encoding.UTF8.GetBytes(text)));
+
+    public async Task<bool> Expect(string value)
+    {
+        for (int i = 0; i < 200; i++)
+        {
+            lock (_buffer)
+                if (Encoding.UTF8.GetString(_buffer.ToArray()) == value) return true;
+            await System.Threading.Tasks.Task.Delay(20);
+        }
+        return false;
+    }
+
+    private void Receive(object message)
+    {
+        var data = JsonSerializer.SerializeToElement(message);
+        if (data.GetProperty("id").GetString() != Session.Id) throw new InvalidDataException();
+        switch (data.GetProperty("type").GetString())
+        {
+            case "running": Ready.TrySetResult(); break;
+            case "exit": Exit = data.GetProperty("code").GetInt32(); break;
+            case "data":
+                lock (_buffer) _buffer.Write(data.GetProperty("data").GetBytesFromBase64());
+                Session.Acknowledge();
+                break;
+        }
+    }
+}

@@ -16,6 +16,10 @@ public static class I18n
 
     public static string Lang => _langCandidate;
 
+    public static Dictionary<string,string> WorkspaceLabels() => _fallback.Keys.Union(_current.Keys)
+        .Where(key => key.StartsWith("ui.", StringComparison.Ordinal))
+        .ToDictionary(key => key[3..], key => T(key));
+
     public static void Load(string? lang)
     {
         _langCandidate = SupportedLangs.Contains(lang) ? lang! : FallbackLang;

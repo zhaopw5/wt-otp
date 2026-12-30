@@ -7,19 +7,44 @@ public static class Program
 {
     /// <summary>GUI 通过 `--session-id` 传进来的会话 ID（一次用户连接一个；缺省由 RunProxied 自己生成）。</summary>
     private static string? _sessionIdOverride;
+    private static (int Columns, int Rows)? _workspaceSize;
 
     public static int Main(string[] argv)
     {
-        try { Console.OutputEncoding = Encoding.UTF8; } catch { /* 无控制台时忽略 */ }
+        bool hosted = argv.FirstOrDefault() == WorkspaceProtocol.Verb;
+        uint oldPage = OperatingSystem.IsWindows() && !hosted ? Native.GetConsoleOutputCP() : 0;
+        try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
 
         try
         {
+            if (hosted)
+            {
+                if (argv.Length != 5 || !Diag.IsValidSessionId(argv[1]) || !ProfileStore.IsValidName(argv[2])
+                    || !int.TryParse(argv[3],out int columns) || !int.TryParse(argv[4],out int rows)
+                    || !WorkspaceProtocol.ValidSize(columns,rows)
+                    || !Console.IsInputRedirected || !Console.IsOutputRedirected || !Console.IsErrorRedirected)
+                    return 2;
+                _sessionIdOverride = argv[1];
+                WorkspaceJob.BindCurrentWorker();
+                _workspaceSize = (columns,rows);
+                I18n.Load(ConfigStore.Load().Lang);
+                return CmdProxy([argv[2]],sshMode: true);
+            }
             return Dispatch(argv);
         }
         catch (Exception ex)
         {
             // 我们自己抛的 ArgumentException / InvalidOperationException / FileNotFoundException 是给用户看的文案；
             // 其它异常只输出类别 + 系统错误码（不打印 ex.Message 原文 —— 可能带路径/命令/远端文本）。
+            if (hosted)
+            {
+                string reason = ex is FileNotFoundException ? "client-missing" : "worker-start-failed";
+                Console.Error.WriteLine("wtop:" + reason);
+                Log.Error("wtop","workspace failed: " + Diag.ErrorSummary(ex));
+                Diag.Event(_sessionIdOverride,0,DiagEvent.SessionEnded,new DiagFields {
+                    Source = "process", Action = "stop", Reason = reason });
+                return 1;
+            }
             if (ex is ArgumentException or InvalidOperationException or FileNotFoundException)
             {
                 Console.Error.WriteLine($"wtop: {ex.Message}");
@@ -27,7 +52,7 @@ public static class Program
             else
             {
                 try { Log.Error("wtop", $"unhandled: {Diag.ErrorSummary(ex)}"); } catch { }
-                Console.Error.WriteLine($"wtop: 内部错误 ({Diag.ErrorSummary(ex)})");
+                Console.Error.WriteLine($"wtop: internal error ({Diag.ErrorSummary(ex)})");
             }
             return 1;
         }
@@ -35,6 +60,8 @@ public static class Program
         {
             // R3：日志改为后台写盘 → 进程退出前做一次有界 Flush（慢盘最多等到超时，不无限等）。
             try { Log.Flush(1500); } catch { }
+            if (hosted) { try { Diag.Flush(500); } catch { } }
+            if (oldPage != 0) Native.SetConsoleOutputCP(oldPage);
         }
     }
 
@@ -248,7 +275,8 @@ public static class Program
 
     private static int CmdProxy(List<string> args, bool sshMode)
     {
-        var opts = Options.Parse(args);
+        var opts = _workspaceSize.HasValue ? new Options() : Options.Parse(args);
+        if (_workspaceSize.HasValue) opts.Positional.Add(args.Single());
         if (opts.Positional.Count == 0)
             throw new ArgumentException(I18n.T("error.missingName"));
 
@@ -284,6 +312,17 @@ public static class Program
         if (sshMode && opts.Positional.Count == 1 && opts.Rest.Count == 0)
         {
             var spec = SshCommandLine.TryParse(command);
+            if (_workspaceSize.HasValue)
+            {
+                if (!WorkspaceProtocol.IsSsh(spec))
+                {
+                    Console.Error.WriteLine(WorkspaceProtocol.Refused);
+                    Diag.Event(_sessionIdOverride,0,DiagEvent.SessionEnded,new DiagFields {
+                        Source = "process", Action = "stop", Reason = "unsupported-command" });
+                    return 2;
+                }
+                spec = WorkspaceProtocol.Resolve(spec!);
+            }
             if (spec is null)
             {
                 decision = new CommandDecision { Kind = CommandKind.OneShot, Reason = "unparsable-command" };
@@ -310,7 +349,7 @@ public static class Program
         }
 
         // R4：临时只能手动恢复——在发起连接前就告诉用户；自动填写认证材料不受影响（WTOP_RECONNECT=0 只停自动重试）。
-        if (sshMode)
+        if (sshMode && !_workspaceSize.HasValue)
             Console.Write("\r\n[wtop] " + I18n.T("start.manualOnly") + "\r\n");
 
         return RunProxied(snapshot, execCommand, decision);
@@ -326,7 +365,6 @@ public static class Program
         var kind = decision.Kind;
         bool interactive = kind == CommandKind.InteractiveSsh;
         bool autoFill = decision.AutoFill;   // R2：命令类型 / 自动填充 / 自动重试 分开；未验证配置 → 只手动连接
-        Native.SetConsoleTitleW($"wtop - {profile.Name}");
 
         // R2：commandLine 已由 CmdProxy 按 argv 数组渲染（ssh 命令含保活参数；值仍是 15/3/TCPKeepAlive=yes/ConnectTimeout=60）。
         var baseCommand = commandLine;
@@ -379,7 +417,7 @@ public static class Program
 
             Log.Info("wtop", $"profile={profile.Name} attempt #{attempt} starting");
 
-            var runner = new PtyRunner();
+            var runner = new PtyRunner { WorkspaceSize = _workspaceSize };
             runner.OnChildStarted = () =>
             {
                 if (pendingReservation is not null)
@@ -389,6 +427,7 @@ public static class Program
                     pendingReservation = null;
                 }
                 owner.ChildStarted();
+                if (_workspaceSize.HasValue) Console.Error.WriteLine(WorkspaceProtocol.Ready);
             };
             runner.OnChildExitedObserved = (waitOk, exitKnownFlag, code) =>
             {
@@ -471,6 +510,7 @@ public static class Program
             }
             catch (Exception ex)
             {
+                if (_workspaceSize.HasValue) Console.Error.WriteLine("wtop:worker-start-failed");
                 localError = Diag.ErrorCategoryOf(ex);
                 Log.Error("wtop", $"attempt failed: {Diag.ErrorSummary(ex)}");
             }

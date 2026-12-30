@@ -22,8 +22,6 @@ internal sealed class ProfileDialog : Form
     private readonly NumericUpDown _numPeriod = new();
     private readonly ComboBox _cmbAlgo = new();
     private readonly CheckBox _chkClear = new();
-    private readonly CheckBox _chkReconnect = new();
-    private readonly CheckBox _chkNodeOpt = new();
 
     private readonly Label _lblName = new();
     private readonly Label _lblUri = new();
@@ -35,11 +33,9 @@ internal sealed class ProfileDialog : Form
     private readonly Label _lblAlgorithm = new();
     private readonly Label _lblCommand = new();
     private readonly Label _lblPassword = new();
-    private readonly Label _lblAdv = new();
+    private readonly CheckBox _advanced = new();
     private readonly Label _lblPatterns = new();
     private readonly Label _lblPwPatterns = new();
-    private readonly Label _lblReconnect = new();
-    private readonly Label _lblNodeOpt = new();
     private readonly Label _lblCode = new();
     private readonly Label _lblCodeCaption = new();
     private readonly System.Windows.Forms.Timer _codeTimer = new();
@@ -52,12 +48,18 @@ internal sealed class ProfileDialog : Form
 
         Font = new Font("Segoe UI", 9.5f);
         Text = existing is null ? I18n.T("gui.dlg.new") : I18n.T("gui.dlg.edit");
-        FormBorderStyle = FormBorderStyle.FixedDialog;
+        FormBorderStyle = FormBorderStyle.Sizable;
         MaximizeBox = false;
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(740, 650);
+        BackColor = Color.White;
+        MinimumSize = new Size(580, 380);
+        ClientSize = new Size(716, Math.Min(510, Screen.FromControl(this).WorkingArea.Height - 90));
+        _btnSave.BackColor = Color.FromArgb(26, 99, 94);
+        _btnSave.ForeColor = Color.White;
+        _btnSave.FlatStyle = FlatStyle.Flat;
+        _btnSave.FlatAppearance.BorderSize = 0;
         AutoScaleMode = AutoScaleMode.Font;
 
         var table = new TableLayoutPanel
@@ -84,8 +86,13 @@ internal sealed class ProfileDialog : Form
             row++;
         }
 
+        _txtName.MaxLength = 64;
         _txtName.Dock = DockStyle.Fill;
         AddRow(_lblName, _txtName);
+        _txtCommand.PlaceholderText = "ssh user@host";
+        AddRow(_lblCommand, _txtCommand);
+        _txtSecret.UseSystemPasswordChar = true;
+        _txtUri.UseSystemPasswordChar = true;
 
         _txtUri.PlaceholderText = "otpauth://totp/...";
         _txtUri.TextChanged += (_, _) => TryFillFromUri();
@@ -95,6 +102,29 @@ internal sealed class ProfileDialog : Form
         AddRow(_lblAccount, _txtAccount);
         _txtSecret.PlaceholderText = "Base32";
         AddRow(_lblSecret, _txtSecret);
+
+        _lblCode.ForeColor = Color.FromArgb(18, 109, 98);
+        _lblCode.Font = new Font(Font, FontStyle.Bold);
+        _lblCode.AutoSize = true;
+        AddRow(_lblCodeCaption, _lblCode);
+
+        _txtPassword.PlaceholderText = I18n.T("ui.optional");
+        _txtPassword.UseSystemPasswordChar = true;
+        AddRow(_lblPassword, _txtPassword);
+
+        _chkClear.AutoSize = true;
+        _chkClear.Visible = false; // Only offer removal when a password is stored.
+        _chkClear.Margin = new Padding(0, 0, 0, 4);
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        table.Controls.Add(_chkClear, 1, row);
+        row++;
+
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _advanced.AutoSize = true;
+        _advanced.Margin = new Padding(0, 14, 0, 8);
+        _advanced.ForeColor = _lblCode.ForeColor;
+        table.Controls.Add(_advanced, 1, row++);
+        int firstAdvancedRow = row;
 
         _numDigits.Minimum = 4;
         _numDigits.Maximum = 10;
@@ -115,52 +145,29 @@ internal sealed class ProfileDialog : Form
         AddRow(_lblAlgorithm, _cmbAlgo);
 
         // 实时算码预览：改完密钥/链接就能一眼核对是不是和 Aegis 上的一致，不用先保存再试登录。
-        _lblCode.AutoSize = true;
-        AddRow(_lblCodeCaption, _lblCode);
-
-        _txtCommand.PlaceholderText = "ssh lxplus";
-        AddRow(_lblCommand, _txtCommand);
-
-        _txtPassword.UseSystemPasswordChar = true;
-        AddRow(_lblPassword, _txtPassword);
-
-        _chkClear.AutoSize = true;
-        _chkClear.Visible = false; // 只有编辑「已存密码」的档案时才显示
-        _chkClear.Margin = new Padding(0, 0, 0, 4);
-        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        table.Controls.Add(_chkClear, 1, row);
-        row++;
-
-        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        _lblAdv.AutoSize = true;
-        _lblAdv.Anchor = AnchorStyles.Left | AnchorStyles.Top;
-        _lblAdv.Margin = new Padding(0, 16, 0, 4);
-        table.Controls.Add(_lblAdv, 0, row);
-        table.Controls.Add(new Panel { Height = 1 }, 1, row);
-        row++;
-
-        _chkReconnect.AutoSize = true;
-        _chkReconnect.Checked = true;
-        _chkReconnect.Margin = new Padding(0, 0, 0, 4);
-        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        table.Controls.Add(_lblReconnect, 0, row);
-        table.Controls.Add(_chkReconnect, 1, row);
-        row++;
-
-        _chkNodeOpt.AutoSize = true;
-        _chkNodeOpt.Margin = new Padding(0, 0, 0, 4);
-        _lblNodeOpt.AutoSize = true;
-        _lblNodeOpt.Anchor = AnchorStyles.Left | AnchorStyles.Top;
-        _lblNodeOpt.Margin = new Padding(0, 0, 0, 4);
-        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        table.Controls.Add(_lblNodeOpt, 0, row);
-        table.Controls.Add(_chkNodeOpt, 1, row);
-        row++;
-
         _txtPatterns.PlaceholderText = "verification code|passcode";
         AddRow(_lblPatterns, _txtPatterns);
         _txtPwPatterns.PlaceholderText = "password:|password for";
         AddRow(_lblPwPatterns, _txtPwPatterns);
+
+        void ShowAdvancedFields()
+        {
+            table.SuspendLayout();
+            foreach (Control field in table.Controls)
+                if (table.GetRow(field) >= firstAdvancedRow) field.Visible = _advanced.Checked;
+            table.ResumeLayout(true);
+        }
+        ShowAdvancedFields();
+        _advanced.CheckedChanged += (_, _) =>
+        {
+            ShowAdvancedFields();
+            if (_advanced.Checked)
+            {
+                int height = Math.Min(680, Screen.FromControl(this).WorkingArea.Height - 90);
+                if (height > ClientSize.Height) ClientSize = new Size(ClientSize.Width, height);
+                table.ScrollControlIntoView(_txtPwPatterns);
+            }
+        };
 
         var buttons = new FlowLayoutPanel
         {
@@ -195,7 +202,7 @@ internal sealed class ProfileDialog : Form
         _codeTimer.Interval = 500;
         _codeTimer.Tick += (_, _) => UpdateCodePreview();
         _codeTimer.Start();
-        FormClosed += (_, _) => _codeTimer.Stop();
+        FormClosed += (_, _) => _codeTimer.Dispose();
 
         if (existing is not null) LoadExisting(existing);
 
@@ -217,15 +224,9 @@ internal sealed class ProfileDialog : Form
         _lblCommand.Text = I18n.T("gui.dlg.command");
         _lblPassword.Text = I18n.T("gui.dlg.password");
         _chkClear.Text = I18n.T("gui.dlg.clearPassword");
-        _lblAdv.Text = I18n.T("gui.dlg.advanced");
-        _lblReconnect.Text = I18n.T("gui.dlg.reconnect");
-        _chkReconnect.Text = I18n.T("gui.dlg.reconnectCheck");
+        _advanced.Text = I18n.T("gui.dlg.advanced");
         // R4：当前版本断开后只支持手动重试（R1 证据规则下生产不会自动重连）；节点择优自 docs/02 起暂停。
         // 两个开关只保留旧档案字段（保存时不改值），不再作为有效功能展示。
-        _chkReconnect.Enabled = false;
-        _chkNodeOpt.Enabled = false;
-        _lblNodeOpt.Text = I18n.T("gui.dlg.nodeOptimize");
-        _chkNodeOpt.Text = I18n.T("gui.dlg.nodeOptimizeCheck");
         _lblCodeCaption.Text = I18n.T("gui.dlg.code");
         _lblPatterns.Text = I18n.T("gui.dlg.patterns");
         _lblPwPatterns.Text = I18n.T("gui.dlg.pwPatterns");
@@ -250,8 +251,6 @@ internal sealed class ProfileDialog : Form
             _txtCommand.Text = p.Command ?? p.BuildDefaultCommand();
             _txtPatterns.Text = string.Join("|", p.Patterns);
             _txtPwPatterns.Text = string.Join("|", p.PasswordPatterns);
-            _chkReconnect.Checked = p.AutoReconnect;
-            _chkNodeOpt.Checked = p.NodeOptimize;
 
             // 「双因子链接」一定要填上：按当前真正生效的参数（密钥/签发者/账号/位数/周期/算法）拼出规范 URI。
             // 以前这里没填，编辑框一打开链接是空的（存的 Uri 也从不更新），改完一保存又可能被清空/盖回旧值。
@@ -302,7 +301,7 @@ internal sealed class ProfileDialog : Form
             if (!OtpAuthUri.IsTotp(u))
             {
                 // 只支持 TOTP：HOTP 等链接不自动填充（保存时也会明确拒绝，不会把它重建成 TOTP 链接）。
-                Log.Warn("gui", $"unsupported otpauth type in link: {u.Type} (only totp supported)");
+                Log.Warn("gui", "unsupported authenticator type");
                 return;
             }
             _effectiveSecret = u.Secret;
@@ -407,6 +406,13 @@ internal sealed class ProfileDialog : Form
             }
         }
 
+        var command = NullIfBlank(_txtCommand.Text);
+        if (command is not null && !WorkspaceProtocol.IsSsh(SshCommandLine.TryParse(command)))
+        {
+            Warn(I18n.T("ui.unsupported"));
+            return;
+        }
+
         var secretText = CurrentSecret();
         byte[] key;
         try
@@ -442,11 +448,13 @@ internal sealed class ProfileDialog : Form
             Digits = digits,
             Period = period,
             Algorithm = algorithm,
-            Command = NullIfBlank(_txtCommand.Text),
+            Command = _existing?.Command is null && command == _existing?.BuildDefaultCommand() ? null : command,
+            Host = command is null ? null : _existing?.Host,
+            User = command is null ? null : _existing?.User,
             Patterns = SplitList(_txtPatterns.Text),
             PasswordPatterns = SplitList(_txtPwPatterns.Text),
-            AutoReconnect = _chkReconnect.Checked,
-            NodeOptimize = _chkNodeOpt.Checked,
+            AutoReconnect = _existing?.AutoReconnect ?? true,
+            NodeOptimize = _existing?.NodeOptimize ?? false,
         };
 
         // 新输入的密码优先于「清除」勾选：填了新密码就按新密码算，避免勾了清除又填密码时被悄悄清掉。

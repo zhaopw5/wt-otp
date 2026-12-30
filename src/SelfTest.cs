@@ -104,11 +104,15 @@ internal static class SelfTest
         Check(!motdD.Feed("Please set up two-factor authentication on your account"u8), "散文里的 two-factor 不误触发");
 
         Console.WriteLine("[6] DPAPI 加解密回环");
-        var plain = Encoding.UTF8.GetBytes("{\"secret\":\"round-trip\"}");
-        var sealedBytes = Dpapi.Protect(plain);
-        var opened = Dpapi.Unprotect(sealedBytes);
-        Check(Encoding.UTF8.GetString(opened) == "{\"secret\":\"round-trip\"}", "加密后能解回原文");
-        Check(!sealedBytes.SequenceEqual(opened), "密文与明文不同");
+        if (OperatingSystem.IsWindows())
+        {
+            var plain = Encoding.UTF8.GetBytes("{\"secret\":\"round-trip\"}");
+            var sealedBytes = Dpapi.Protect(plain);
+            var opened = Dpapi.Unprotect(sealedBytes);
+            Check(Encoding.UTF8.GetString(opened) == "{\"secret\":\"round-trip\"}", "Protected data round trip");
+            Check(!sealedBytes.SequenceEqual(opened), "Protected data differs from the input");
+        }
+        else Console.WriteLine("SKIP Windows data protection round trip");
 
         Console.WriteLine("[7] 防断连：保活参数注入");
         Check(Program.AugmentKeepAlive("ssh sysu01") == "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=60 sysu01", "ssh 命令前补保活参数（ConnectTimeout=60：ProxyJump 时要把跳板认证时间算进去）");
@@ -740,6 +744,7 @@ internal static class SelfTest
         }
 
         Console.WriteLine("[12] 档案保存原子性 / 旧档案迁移标记 / HOTP 拒绝");
+        if (OperatingSystem.IsWindows())
         {
             var oldHome = Environment.GetEnvironmentVariable("WTOP_HOME");
             var th = MakeTempDir("wtop-selftest-home-");
@@ -769,6 +774,7 @@ internal static class SelfTest
                 try { Directory.Delete(th, true); } catch { }
             }
         }
+        else Console.WriteLine("SKIP Windows encrypted profile replacement");
         {
             var root = MakeTempDir("wtop-selftest-mig-");
             try
@@ -1561,6 +1567,7 @@ internal static class SelfTest
                 using (var c2 = new CancellationTokenSource()) { Check(Program.WaitForRetry(30, out var cc2, c2.Token) && !cc2, "未取消 → 等满后继续"); }
             }
             // R1：ProfileStore 单次读取快照（版本 = 同一份密文字节 SHA-256；失败明确；不返回空版本）
+            if (OperatingSystem.IsWindows())
             {
                 var oldHome = Environment.GetEnvironmentVariable("WTOP_HOME");
                 var th = MakeTempDir("wtop-r1-snap-");
@@ -1589,6 +1596,7 @@ internal static class SelfTest
                 }
                 finally { Environment.SetEnvironmentVariable("WTOP_HOME", oldHome); try { Directory.Delete(th, true); } catch { } }
             }
+            else Console.WriteLine("SKIP Windows encrypted profile snapshots");
         }
 
         Console.WriteLine("[23] R2 命令分类：argv 严格白名单 / 有效配置 / 解析-渲染 / 未知配置只保留手动连接");
@@ -1598,7 +1606,7 @@ internal static class SelfTest
                 => new SshEffectiveConfig { RemoteCommand = remote, SessionType = session, RequestTty = tty, ForwardX11 = x11, ProxyJump = jump, Fields = 10 };
 
             // ---- R2 §一 表格（argv 可判定的部分；cfg=null 时 argv 通过 → InteractiveSsh/config-unknown）----
-            var mustOne = new (string cmd, string why)[]
+            var mustOne = new (string cmd, string? why)[]
             {
                 ("ssh demo.invalid uptime", "remote-command"),
                 ("ssh -N demo.invalid", "unsupported-option"),
