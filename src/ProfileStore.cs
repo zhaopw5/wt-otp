@@ -54,7 +54,11 @@ public sealed class Profile
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 
     [JsonIgnore]
-    public byte[] Key => Totp.Base32Decode(Secret);
+    public bool HasAuthenticator => !string.IsNullOrWhiteSpace(Secret);
+
+    [JsonIgnore]
+    public byte[] Key => HasAuthenticator ? Totp.Base32Decode(Secret)
+        : throw new InvalidOperationException(I18n.T("error.noAuthenticator"));
 
     public string BuildDefaultCommand()
     {
@@ -175,7 +179,7 @@ public static class ProfileStore
         public required string Version { get; init; }
     }
 
-    public enum SnapshotError { None, NotFound, Unreadable, DecryptFailed, NameMismatch, Invalid }
+    public enum SnapshotError { None, NotFound, Unreadable, DecryptFailed, NameMismatch, Invalid, EmptyCopy }
 
     /// <summary>单次读取快照：读取一次文件字节 → 对同一份字节算版本 → 解密 → 校验载荷标识 → 返回。失败明确返回错误，不产生空版本。</summary>
     public static bool TryReadSnapshot(string name, out ProfileSnapshot? snapshot, out SnapshotError error)
@@ -190,6 +194,7 @@ public static class ProfileStore
             catch (DirectoryNotFoundException) { error = SnapshotError.NotFound; return false; }
             catch { error = SnapshotError.Unreadable; return false; }
 
+            if (!sealedBytes.AsSpan().ContainsAnyExcept((byte)0)) { error = SnapshotError.EmptyCopy; return false; }
             string version = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(sealedBytes));
             byte[] json;
             try { json = Dpapi.Unprotect(sealedBytes); }
@@ -200,10 +205,10 @@ public static class ProfileStore
             {
                 profile = JsonSerializer.Deserialize<Profile>(json, JsonOptions);
             }
-            catch { error = SnapshotError.DecryptFailed; return false; }
+            catch { error = SnapshotError.Invalid; return false; }
             finally { Array.Clear(json); }
 
-            if (profile is null) { error = SnapshotError.DecryptFailed; return false; }
+            if (profile is null) { error = SnapshotError.Invalid; return false; }
             if (!string.Equals(profile.Name, name, StringComparison.OrdinalIgnoreCase)) { error = SnapshotError.NameMismatch; return false; }
             snapshot = new ProfileSnapshot { Profile = profile, Version = version };
             error = SnapshotError.None;
@@ -293,35 +298,52 @@ public static class ProfileStore
         return bytes;
     }
 
-    public static ImportStatus TryImport(string path)
+    public static ImportStatus TryImport(string path, int? operation = null, int? item = null)
     {
+        void Trace(string stage, string? reason = null, long? bytes = null, Exception? error = null)
+        {
+            if (operation.HasValue) SupportReport.Note("import", stage, reason, operation, item,
+                bytes: bytes, error: error);
+        }
+
         string name = Path.GetFileNameWithoutExtension(path);
         if (!IsValidName(name) || !Path.GetExtension(path).Equals(".bin", StringComparison.OrdinalIgnoreCase))
+        {
+            Trace("validate", "filename");
             return ImportStatus.InvalidFile;
+        }
 
         byte[] bytes;
         try { bytes = ReadImportFile(path); }
-        catch (InvalidDataException) { return ImportStatus.InvalidFile; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return ImportStatus.CannotRead; }
+        catch (InvalidDataException ex) { Trace("read", "oversize", error: ex); return ImportStatus.InvalidFile; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { Trace("read", "failed", error: ex); return ImportStatus.CannotRead; }
+        Trace("read", bytes: bytes.Length);
         if (!bytes.AsSpan().ContainsAnyExcept((byte)0)) return ImportStatus.EmptyCopy;
 
         // Unprotect clears its input. Validate a copy and publish only the original ciphertext.
         Profile profile;
         try { profile = Decrypt(bytes.ToArray()); }
-        catch (InvalidOperationException) { return ImportStatus.CannotDecrypt; }
-        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return ImportStatus.InvalidFile; }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        { Trace("decrypt", "failed", error: ex); return ImportStatus.CannotDecrypt; }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+        { Trace("validate", "invalid", error: ex); return ImportStatus.InvalidFile; }
         if (!string.Equals(profile.Name, name, StringComparison.OrdinalIgnoreCase))
             return ImportStatus.NameMismatch;
+        Trace("validate", "match");
 
         try
         {
             var status = PublishImport(name, bytes);
+            Trace("write", status.ToString());
             if (status == ImportStatus.Conflict) return status;
             var expected = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
-            return TryReadSnapshot(name, out var snapshot, out _) && snapshot!.Version == expected
-                ? status : ImportStatus.VerificationFailed;
+            bool verified = TryReadSnapshot(name, out var snapshot, out var failure) && snapshot!.Version == expected;
+            Trace("verify", verified ? "passed" : failure == SnapshotError.None ? "changed" : failure.ToString());
+            return verified ? status : ImportStatus.VerificationFailed;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return ImportStatus.CannotWrite; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { Trace("write", "failed", error: ex); return ImportStatus.CannotWrite; }
     }
 
     internal static ImportStatus PublishImport(string name, byte[] bytes)

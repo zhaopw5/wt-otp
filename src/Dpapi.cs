@@ -59,7 +59,8 @@ public static class Dpapi
                 : CryptUnprotectData(ref inBlob, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CRYPTPROTECT_UI_FORBIDDEN, out outBlob);
 
             if (!ok)
-                throw new InvalidOperationException(Native.LastError(protect ? "CryptProtectData" : "CryptUnprotectData"));
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),
+                    protect ? "CryptProtectData failed" : "CryptUnprotectData failed");
 
             try
             {

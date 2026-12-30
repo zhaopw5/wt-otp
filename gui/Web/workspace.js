@@ -36,6 +36,12 @@ function notice(key) {
   $('#notice').hidden = false;
   hideNotice = setTimeout(() => $('#notice').hidden = true, 3100);
 }
+function windowState(maximized) {
+  $('#windowButtons').classList.toggle('maximized', Boolean(maximized));
+  const toggle = $('[data-window="maximize"]');
+  toggle.title = label(maximized ? 'restoreWindow' : 'maximize');
+  toggle.setAttribute('aria-label', toggle.title);
+}
 function loadProfiles(m) {
   closePicker();
   labels = m.labels;
@@ -47,6 +53,10 @@ function loadProfiles(m) {
     el.setAttribute('aria-label', el.title);
   });
   $('#filter').placeholder = label('search');
+  document.body.classList.toggle('merged', Boolean(m.merged));
+  $('#windowButtons').hidden = !m.merged;
+  text('#version', m.merged ? m.version : '');
+  windowState(m.maximized);
   $('#filter').setAttribute('aria-label', label('search'));
   $('#warning').hidden = !m.unreadable;
   text('#warning', label('unreadable').replace('{0}', m.unreadable));
@@ -81,6 +91,9 @@ function drawList() {
 }
 function desk() {
   const p = profile();
+  const hasCode = p?.hasAuthenticator ?? (p?.period > 0);
+  $('#codeRow').hidden = !hasCode;
+  $('#secondary').hidden = Boolean(p && !p.canConnect && !hasCode);
   $('#info').hidden = !p;
   $('#first').hidden = Boolean(p);
   text('#kind', label(!p ? 'welcome' : p.canConnect ? 'server' : 'local'));
@@ -100,7 +113,7 @@ function desk() {
 }
 function countdown() {
   const p = profile();
-  if (active || !p || p.period < 1) return;
+  if (active || !p || p.hasAuthenticator === false || p.period < 1) return;
   const seconds = p.period - Math.floor(Date.now()/1000) % p.period;
   text('#period', label('remaining').replace('{0}', seconds));
 }
@@ -144,7 +157,8 @@ function render() {
     document.body.classList.remove('expanded');
   }
   clearInterval(countdownTimer);
-  if (!tab && profile()?.period > 0) countdownTimer = setInterval(countdown, 1000);
+  if (!tab && profile()?.hasAuthenticator !== false && profile()?.period > 0)
+    countdownTimer = setInterval(countdown, 1000);
   $('#expand').hidden = !tab;
   $('#expand').title = label(document.body.classList.contains('expanded') ? 'showSidebar' : 'hideSidebar');
   $('#expand').setAttribute('aria-label', $('#expand').title);
@@ -237,6 +251,7 @@ function openTab(m) {
 }
 function receive({data: m}) {
   if (m.type === 'profiles') return loadProfiles(m);
+  if (m.type === 'windowState') return windowState(m.maximized);
   if (m.type === 'notice') return notice(m.key);
   if (m.type === 'open') return openTab(m);
   const tab = tabs.get(m.id);
@@ -322,10 +337,10 @@ $('#filter').onkeydown = e => { if (e.key === 'Enter') $('#list button')?.click(
 $('#copy').onclick = () => { copy(); tabs.get(active)?.term.focus(); };
 $('#paste').onclick = paste;
 $('#disconnect').onclick = () => post('close', {id: active});
-$('#diagnostics').onclick = () => {
-  const report = tabs.get(active)?.report;
-  if (report) post('copy', {data: report});
-};
+$('#copyReport').onclick = $('#diagnostics').onclick = () => post('diagnostics', {id: active || ''});
+document.querySelectorAll('[data-window]').forEach(el => {
+  el.onclick = () => post('window', {action: el.dataset.window});
+});
 $('#retry').onclick = () => post('connect', {name: tabs.get(active).name, anchor: active, placement: 'replace'});
 document.querySelectorAll('[data-action]').forEach(el => {
   el.onclick = () => post(el.dataset.action, {name: selected});

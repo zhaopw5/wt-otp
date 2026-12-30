@@ -76,7 +76,10 @@ internal static class WindowsChecks
             if (!terminalFirst)
             {
                 source.Command = SshCommandLine.QuoteArg(fake) + " -D 1080 workstation.invalid";
+                source.Secret = "";
                 ProfileStore.Save(source);
+                if (ProfileStore.Load(source.Name).HasAuthenticator)
+                    throw new InvalidDataException("A plain connection acquired an authenticator");
             }
             var root = Directory.CreateDirectory(Path.Combine(home, terminalFirst ? "terminal" : "app")).FullName;
             string Marker(string file) => Path.Combine(root, file);

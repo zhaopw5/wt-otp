@@ -6,7 +6,7 @@
 
 1. 将新版解压到当前 Windows 账户可写的新目录，保留旧目录。便携包包含 64 位 .NET 桌面运行环境。界面需要 [Microsoft Edge WebView2 运行时](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)，连接需要 [Windows OpenSSH 客户端](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse)。只需客户端组件。程序未做代码签名，使用前请核对来源。
 2. **导入旧连接**时，请使用原电脑和原 Windows 账户。旧版的「档案」就是保存的一条连接设置，例如 `lxplus`。在新版点击「导入旧连接」，从**以前能正常连接的旧程序目录**下的 `data\profiles` 选择 `lxplus.bin` 等原件，可以多选。如果设置过 `WTOP_HOME`，请在该目录的 `profiles` 中查找。文件可能包含登录密码和验证码密钥，请勿外发。
-3. **首次添加连接**时，点击「添加连接」，填写名称和连接命令，例如 `ssh user@host` 或 `ssh -p 2222 user@host`。粘贴验证器提供的 `otpauth://totp/…` 链接或 Base32 密钥，核对验证码预览后保存。密码可留空。只需要验证码时，连接命令也可留空。
+3. **首次添加连接**时，点「添加连接」，只需填写名称和命令，例如 `ssh user@host` 或 `ssh -p 2222 user@host`。密码可留空，验证器默认关闭。需要自动生成动态验证码时才勾选「使用验证器」，粘贴验证器链接或填写 Base32 密钥，核对预览后保存。只保存验证码时，命令可留空。
 4. 选中连接，点击「连接服务器」。首次连接请通过可信渠道核对服务器指纹。界面显示「会话运行中」表示客户端进程已经启动。**登录是否成功，以远端返回的提示和命令执行结果为准。** 如果自动填写条件不足，按终端提示手动输入。
 5. 新版入口确认可用后，可自行将快捷方式指向 `wtop-gui.exe`。旧版启动脚本和旧快捷方式不会被便携包接管。请保持程序目录中的文件完整。
 
@@ -21,10 +21,22 @@
 
 ## 日常操作
 
+- 软件名、版本、连接管理、终端标签和窗口按钮位于同一行。可拖动左侧软件名或标签右侧的空白区域，双击可最大化或还原。如果电脑上的 WebView2 运行时不支持[窗口拖动区域](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2settings9?view=webview2-1.0.2849.39)，会保留系统标题栏。
+
 - 点击左上方「连接管理」选择其他连接，切换时保留现有会话。点击标签栏最左侧的侧栏图标扩大终端区域。`Ctrl+Shift+F` 定位到搜索框，`Ctrl+Tab` 循环切换标签。
 - 选中文字后用 `Ctrl+Shift+C` 复制，`Ctrl+Shift+V` 粘贴。粘贴包含换行或控制字符的内容时需确认。终端中的 `Ctrl+C` 保留给远端程序。
-- 断开运行中的标签或退出整个窗口需要确认。会话结束后，最后的输出和退出码留在原标签里。手动点击「重新连接」会在原窗格位置新建连接，旧标签独立保留供查错，之前的输入不会重放。出现失败时，可点击「复制诊断」分享不含终端正文的摘要。
+- 断开运行中的标签或退出整个窗口需要确认。会话结束后，最后的输出和退出码留在原标签里。手动点击「重新连接」会在原窗格位置新建连接，旧标签独立保留供查错，之前的输入不会重放。失败的标签页下方也有「复制排错日志」。
+- 已配置验证器的连接才显示「复制验证码」。关闭验证器并确认保存，只移除当前连接的验证器设置。未配置时，如服务器要求验证码，在终端中手动输入。
 - 「复制验证码」将当期验证码写入系统剪贴板。需要查看验证码时可在编辑页查看预览。密码、密钥和验证器链接由本机对话框处理。只在自己的可信设备上保存它们。
+
+## 复制排错日志
+
+遇到问题后，在左下角点击「复制排错日志」，把剪贴板内容粘贴到对话中即可。未连接、列表为空或重启软件后也可以复制。要排查某个具体标签，先切回该标签再复制。没有自动上传。
+
+- 导入问题可按操作编号 `op` 和文件序号 `item` 查看来源目录类型、是否与目标同目录、字节数、校验、写入、读回和列表刷新结果。例如 `EmptyCopy` 表示文件为空或全零，`Recovered` 表示已从可用原件恢复。
+- 连接问题可按随机会话编号和尝试次数查看启动、配置检查、认证方式、输出状态、退出码、清理和重连决定。自动写入成功只代表数据已交给本地终端。终端文字提供的登录信号未经过远端身份确认。
+- 报告按协调世界时（Coordinated Universal Time，UTC）排序，从近期记录中提取状态、计数和错误码。排除连接名称、账号、主机地址、完整路径、命令、密码、密钥、验证码和终端正文。原始日志可能含个人信息，请勿直接发送整个目录或连接文件。
+- 报告选取最近 7 天内的部分记录，最多保留最近 180 条事件，指定标签可额外保留最后 96 条。`limited=True` 表示截取了部分记录，`readErrors` 表示读取或解析时遇到的错误数。目录无法写入时，仍可复制本次运行中最近的界面操作。若设置了 `WTOP_DIAG=0`，详细记录关闭，复制时仅有基本环境信息。
 
 ## 连接中断与恢复
 
@@ -78,7 +90,7 @@ if (Test-Path -LiteralPath $historyFile) {
 - `src/PtyRunner.cs` 通过 [Windows 伪控制台](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session)连接 OpenSSH。保留原仓库配套的 `conpty.dll` 和 `OpenConsole.exe`，后者是伪控制台宿主。每个工作进程加入自己的 [Windows 作业对象](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)，用于回收该次连接的子进程。桌面路径不设置外部控制台的标题、输入模式和代码页。
 - 桌面档案只接受 `ssh`、`ssh.exe` 或可信的 `ssh.exe` 绝对路径。简写使用 Windows 系统目录下的 OpenSSH。旧的任意脚本档案可继续用于验证码，需修改连接命令才能在桌面运行。OpenSSH 自身会读取用户配置，导入前请检查自定义客户端、跳板和外部代理命令。只对满足原有认证策略的交互连接自动填充。详见[配置判定](docs/04-OpenSSH-Configuration.md)和[认证设计](docs/06-Authentication.md)。
 - `data\profiles\*.bin` 沿用 Windows 数据保护接口（Data Protection Application Programming Interface，DPAPI）加密格式，通常仅原电脑上的原账户可解密，详见[微软说明](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)。同一用户下的其他程序仍可能解密，勿外发档案。首次运行保留旧版从 `%LOCALAPPDATA%\wt-otp\profiles` 迁移缺失档案的行为。
-- 开启重连或命名会话后，使用 [OpenSSH 的独立诊断输出](https://man.openbsd.org/ssh.1#E) 和 [按函数选择的日志](https://man.openbsd.org/ssh_config#LogVerbose) 核验认证、通道建立和退出状态。每次连接在当前用户临时目录生成随机命名的 `wtop-*.tmp`，可能含主机、账户和认证方式等信息。每次结束时删除，强制关标签时由桌面程序补做清理。异常断电或文件被占用时可能残留，请勿分享原始文件。诊断摘要只包含分类、重试次数等信息，排障优先使用「复制诊断」。
+- 开启重连或命名会话后，使用 [OpenSSH 的独立诊断输出](https://man.openbsd.org/ssh.1#E) 和 [按函数选择的日志](https://man.openbsd.org/ssh_config#LogVerbose) 核验认证、通道建立和退出状态。每次连接在当前用户临时目录生成随机命名的 `wtop-*.tmp`，可能含主机、账户和认证方式等信息。每次结束时删除，强制关标签时由桌面程序补做清理。异常断电或文件被占用时可能残留，请勿分享原始文件。排障时使用「复制排错日志」。
 - `data\config.json` 保存语言，`data\WebView2` 是独立界面缓存，`data\logs` 保存运行日志。默认按会话写入 `data\logs\diag\*.jsonl`，记录阶段、错误类型和退出码等，诊断记录可能包含档案名。程序不主动保存终端全文。`WTOP_HOME` 可替换整个 `data` 目录。仅在测试时使用独立空目录。
 
 ## 命令行与开发验证

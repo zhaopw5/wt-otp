@@ -45,7 +45,8 @@ public static class Program
                 Console.Error.WriteLine("wtop:" + reason);
                 Log.Error("wtop","workspace failed: " + Diag.ErrorSummary(ex));
                 Diag.Event(_sessionIdOverride,0,DiagEvent.SessionEnded,new DiagFields {
-                    Source = "process", Action = "stop", Reason = reason });
+                    Source = "process", Action = "stop", Reason = reason,
+                    ErrorCategory = Diag.ErrorCategoryOf(ex), ErrorCode = Diag.ErrorCodeOf(ex) });
                 return 1;
             }
             if (ex is ArgumentException or InvalidOperationException or FileNotFoundException)
@@ -173,7 +174,8 @@ public static class Program
         else if (opts.Get("secret") is { Length: > 0 } rawSecret)
         {
             var normalized = OtpAuthUri.NormalizeSecret(rawSecret);
-            _ = Totp.Base32Decode(normalized); // 验证合法性，坏 secret 现在就炸
+            if (Totp.Base32Decode(normalized).Length == 0)
+                throw new ArgumentException(I18n.T("error.needUriOrSecret"));
             parsed = new OtpAuthUri
             {
                 Type = "totp",
@@ -185,10 +187,9 @@ public static class Program
                 Period = int.TryParse(opts.Get("period"), out var p) ? p : Totp.DefaultPeriod,
             };
         }
-        else
-        {
-            throw new ArgumentException(I18n.T("error.needUriOrSecret"));
-        }
+        else if (!string.IsNullOrWhiteSpace(opts.Get("command")) || !string.IsNullOrWhiteSpace(opts.Get("host")))
+            parsed = new OtpAuthUri();
+        else throw new ArgumentException(I18n.T("error.needUriOrSecret"));
 
         if (!OtpAuthUri.IsTotp(parsed))
             throw new NotSupportedException(I18n.T("error.notTotp", parsed.Type));
@@ -238,7 +239,8 @@ public static class Program
             var display = string.IsNullOrEmpty(p.Issuer) ? p.Account : $"{p.Issuer}:{p.Account}";
             var command = p.BuildDefaultCommand();
             var pwMark = string.IsNullOrEmpty(p.Password) ? "" : " [pw]";
-            Console.WriteLine($"  {p.Name,-14} {display,-30} {p.Digits}x{p.Period}s  {command}{pwMark}");
+            var codeSettings = p.HasAuthenticator ? $"{p.Digits}x{p.Period}s" : "-";
+            Console.WriteLine($"  {p.Name,-14} {display,-30} {codeSettings}  {command}{pwMark}");
         }
         return 0;
     }
@@ -348,7 +350,11 @@ public static class Program
                 decision = SshClassifier.Classify(spec, null);   // argv 层；cfg=null 时若 argv 通过 → InteractiveSsh / config-unknown
                 if (decision.Kind == CommandKind.InteractiveSsh)
                 {
+                    var probeStarted = Environment.TickCount64;
                     var cfg = SshConfigProbe.TryRead(recovery?.ProbeCommand() ?? spec, out var why);
+                    Diag.Event(_sessionIdOverride, 0, DiagEvent.ConfigChecked, new DiagFields {
+                        Source = "process", Action = cfg == null ? "failed" : "passed",
+                        Reason = cfg == null ? why : null, DurationMs = Environment.TickCount64 - probeStarted });
                     if (recovery?.Validate(cfg) is { } refusal)
                     {
                         Console.Error.WriteLine(refusal);
@@ -387,7 +393,7 @@ public static class Program
         var version = snapshot.Version;
         var kind = decision.Kind;
         bool interactive = kind == CommandKind.InteractiveSsh;
-        bool autoFill = decision.AutoFill;   // R2：命令类型 / 自动填充 / 自动重试 分开；未验证配置 → 只手动连接
+        bool autoFill = decision.AutoFill && (profile.HasAuthenticator || !string.IsNullOrEmpty(profile.Password));
 
         // Do not change the options after the effective configuration check.
         var baseCommand = commandLine;
@@ -417,10 +423,10 @@ public static class Program
         {
             Target = profile.Name, Source = "process",
             CommandKind = interactive ? "interactive" : "oneshot", Mode = "conpty", Route = decision.Route, Trusted = false,
-            Phase = RetryPolicy.Mode,
+            Phase = RetryPolicy.Mode, Reason = decision.Reason, Reconnect = autoReconnect,
+            Authenticator = profile.HasAuthenticator, SavedPassword = !string.IsNullOrEmpty(profile.Password),
         });
-        if (!autoFill) Log.Info("wtop", interactive ? "mode: interactive but config unverified -> manual connect only (no auto-fill / no auto-retry)" : "mode: one-shot (no auto-retry, no auto-fill)");
-        Log.Info("wtop", $"profile={profile.Name} session={sessionId} start autoReconnect={autoReconnect} maxAuto={policy.MaxExtra} kind={kind} autoFill={autoFill} route={decision.Route} reason={decision.Reason}");
+        Log.Info("wtop", $"session={sessionId} start autoReconnect={autoReconnect} maxAuto={policy.MaxExtra} kind={kind} autoFill={autoFill} route={decision.Route} reason={decision.Reason}");
 
         int attempts = 0;
         RetryReservation? pendingReservation = null;   // 已许可、等待下一轮 OnChildStarted 提交（CommitLaunch）
@@ -441,7 +447,7 @@ public static class Program
             long? childExitTick = null;
             bool evidenceEmitted = false;
 
-            Log.Info("wtop", $"profile={profile.Name} attempt #{attempt} starting");
+            Log.Info("wtop", $"session={sessionId} attempt #{attempt} starting");
 
             var runner = new PtyRunner { WorkspaceSize = _workspaceSize, Restartable = recovery != null && autoReconnect };
             runner.OnChildStarted = () =>
@@ -469,16 +475,17 @@ public static class Program
             runner.OnPumpJoined = (o, i) => owner.PumpJoined(o, i);
             var flow = new LoginFlow(profile)
             {
-                OnNotice = msg => Log.Info("wtop", msg),
+                OnNotice = msg => Diag.Event(sessionId, attempt, DiagEvent.EvidenceObserved,
+                    new DiagFields { Source = "terminal", Reason = msg, Trusted = false }),
             };
             AutoFillInjector? injector = null;
-            if (autoFill)
+            if (decision.AutoFill)
             {
-                var key = profile.Key;
+                var key = profile.HasAuthenticator ? profile.Key : null;
                 injector = new AutoFillInjector(
                     flow,
                     profile.Password,
-                    ct => Totp.NowFresh(profile.Digits, profile.Period, profile.Algorithm, key, ct: ct),
+                    key == null ? null : ct => Totp.NowFresh(profile.Digits, profile.Period, profile.Algorithm, key, ct: ct),
                     write: bytes => recovery != null && !recovery.Read().PromptAllowed
                         ? WriteResult.NotStarted : runner.WriteInput(bytes),
                     info: msg => Log.Info("wtop", msg),
@@ -536,6 +543,8 @@ public static class Program
             {
                 if (_workspaceSize.HasValue) Console.Error.WriteLine("wtop:worker-start-failed");
                 localError = Diag.ErrorCategoryOf(ex);
+                Diag.Event(sessionId, attempt, DiagEvent.EvidenceObserved, new DiagFields {
+                    Source = "process", Action = "failed", ErrorCategory = localError, ErrorCode = Diag.ErrorCodeOf(ex) });
                 Log.Error("wtop", $"attempt failed: {Diag.ErrorSummary(ex)}");
             }
             finally
@@ -590,7 +599,10 @@ public static class Program
             Log.Info("wtop", $"session={sessionId} child exited code={exitCode} exitKnown={exitKnown} sessionEntered={flow.SessionEntered} authRejected={flow.AuthRejected} sessionMs={lifetimeMs} lastOutputAgo={last} cleanup={cleanup}");
             Log.Info("wtop", $"session={sessionId} terminalBytes={terminal.Bytes} visibleText={terminal.Visible} terminalHint={hint} inputJoined={runner.InputPumpJoined} outputJoined={runner.OutputPumpJoined} inputFault={runner.InputReadFailed} outputFault={runner.OutputReadFailed}");
             Diag.Event(sessionId, attempt, DiagEvent.EvidenceObserved, new DiagFields {
-                Source = "terminal", Phase = "terminal-summary", Reason = hint.ToString(), Trusted = false });
+                Source = "terminal", Phase = "terminal-summary", Reason = hint.ToString(), Trusted = false,
+                DurationMs = lifetimeMs, Bytes = terminal.Bytes, Visible = terminal.Visible,
+                LastOutputAgoMs = lastOutputAt is long when ? Environment.TickCount64 - when : null,
+                AuthRejected = flow.AuthRejected, SessionEntered = flow.SessionEntered });
 
             var facts = new RetryFacts
             {
@@ -609,7 +621,7 @@ public static class Program
                     lastFault is not null ? FaultTrust.TerminalOnly : FaultTrust.None,
                 AuthRejected = flow.AuthRejected || client?.Hint == TerminalHint.Authentication,
                 AuthOutcomeUnknown = recovery != null && client?.Accepted != true && (flow.PasswordSent || flow.OtpSent),
-                CredentialTouched = flow.PasswordPromptSeen || flow.PasswordSent || flow.OtpSent,
+                CredentialTouched = flow.PasswordPromptSeen || flow.OtpPromptSeen || flow.PasswordSent || flow.OtpSent,
                 ManualInput = runner.UserInputSeen,
                 CommandKind = kind,
                 AutoReconnect = autoReconnect,

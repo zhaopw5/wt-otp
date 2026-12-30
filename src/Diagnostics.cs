@@ -12,7 +12,7 @@ public enum DiagEvent
 {
     Requested, PlanResolved, ChildStarted, AuthRequested, AuthDeliveryResult, TargetConfirmed,
     EvidenceObserved, TransportFault, PumpEnded, ChildExited, CleanupDone, Decision, RetryScheduled,
-    RetryCancelled, Cancelled, SessionEnded,
+    RetryCancelled, Cancelled, SessionEnded, Desktop, ConfigChecked,
 }
 
 /// <summary>
@@ -42,6 +42,21 @@ public sealed class DiagFields
     public string? Mode { get; init; }          // conpty | native | unknown
     public bool? Trusted { get; init; }
     public int? WaitMs { get; init; }
+    public int? Operation { get; init; }
+    public int? Item { get; init; }
+    public int? Count { get; init; }
+    public long? Bytes { get; init; }
+    public long? DurationMs { get; init; }
+    public bool? Authenticator { get; init; }
+    public bool? SavedPassword { get; init; }
+    public bool? Reconnect { get; init; }
+    public bool? KeepAlive { get; init; }
+    public bool? NamedSession { get; init; }
+    public bool? Visible { get; init; }
+    public bool? SameFolder { get; init; }
+    public long? LastOutputAgoMs { get; init; }
+    public bool? AuthRejected { get; init; }
+    public bool? SessionEntered { get; init; }
 }
 
 /// <summary>
@@ -196,6 +211,21 @@ public static class Diag
                 if (f.ErrorCode.HasValue) d["errorCode"] = f.ErrorCode.Value;
                 if (f.Trusted.HasValue) d["trusted"] = f.Trusted.Value;
                 if (f.WaitMs.HasValue) d["waitMs"] = f.WaitMs.Value;
+                if (f.Operation.HasValue) d["op"] = f.Operation.Value;
+                if (f.Item.HasValue) d["item"] = f.Item.Value;
+                if (f.Count.HasValue) d["count"] = f.Count.Value;
+                if (f.Bytes.HasValue) d["bytes"] = f.Bytes.Value;
+                if (f.DurationMs.HasValue) d["durationMs"] = f.DurationMs.Value;
+                if (f.Authenticator.HasValue) d["authenticator"] = f.Authenticator.Value;
+                if (f.SavedPassword.HasValue) d["savedPassword"] = f.SavedPassword.Value;
+                if (f.Reconnect.HasValue) d["reconnect"] = f.Reconnect.Value;
+                if (f.KeepAlive.HasValue) d["keepAlive"] = f.KeepAlive.Value;
+                if (f.NamedSession.HasValue) d["namedSession"] = f.NamedSession.Value;
+                if (f.Visible.HasValue) d["visible"] = f.Visible.Value;
+                if (f.SameFolder.HasValue) d["sameFolder"] = f.SameFolder.Value;
+                if (f.LastOutputAgoMs.HasValue) d["lastOutputAgoMs"] = f.LastOutputAgoMs.Value;
+                if (f.AuthRejected.HasValue) d["authRejected"] = f.AuthRejected.Value;
+                if (f.SessionEntered.HasValue) d["sessionEntered"] = f.SessionEntered.Value;
             }
 
             // 入队。队列满 → 丢弃并计数；下次成功入队的事件带 dropped=N。
@@ -209,7 +239,9 @@ public static class Diag
             int dropped = Interlocked.Exchange(ref _dropped, 0);
             if (dropped > 0) d["dropped"] = dropped;
 
-            Queue.Enqueue((sid, JsonSerializer.Serialize(d, JsonOpts)));
+            var line = JsonSerializer.Serialize(d, JsonOpts);
+            if (ev == DiagEvent.Desktop) SupportReport.Retain(line);
+            Queue.Enqueue((sid, line));
             EnsureWorker();
             HasWork.Set();
         }

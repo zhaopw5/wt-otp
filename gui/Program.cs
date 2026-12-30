@@ -51,10 +51,13 @@ internal static class Program
 
         try
         {
+            SupportReport.Note("app", "startup", string.IsNullOrWhiteSpace(
+                Environment.GetEnvironmentVariable("WTOP_HOME")) ? "default" : "custom");
             Application.Run(new MainForm(openNew, connectName, editName));
         }
         finally
         {
+            SupportReport.Note("app", "shutdown");
             try { Diag.Flush(500); } catch { }
             try { Wtop.Log.Flush(1500); } catch { }
         }
@@ -63,6 +66,7 @@ internal static class Program
 
     private static void LogCrash(Exception? ex)
     {
+        SupportReport.Note("app", "crash", error: ex);
         var summary = ex is null ? "unknown errorCode=0" : Wtop.Diag.ErrorSummary(ex);
         try { Wtop.Log.Error("gui", "unhandled exception: " + summary); } catch { }
         try { Wtop.Log.Flush(800); } catch { }

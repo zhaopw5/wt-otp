@@ -29,8 +29,10 @@ h1,h2,p { margin: 0 }
 h1 { font-size: clamp(26px, 3vw, 37px); line-height: 1.2; letter-spacing: -.03em; margin: 10px 0; overflow-wrap: anywhere }
 h2 { font-size: 16px; font-weight: 620; line-height: 36px }
 aside { background: var(--ink); color: #d2dfe5; padding: 0 15px; display: flex; flex-direction: column; min-height: 0 }
-.brand { display: flex; align-items: center; gap: 11px; min-height: 81px; font-weight: 650; font-size: 22px; letter-spacing: -.5px; color: white; padding-left: 4px }
-.brand span { border-radius: 9px; display: flex; padding: 5px; background: #90e3ce; color: #0b3a3c }
+.brand { display: flex; align-items: center; gap: 8px; height: 34px; flex: none; margin-bottom: 14px; font-weight: 650; font-size: 15px; color: white; padding-left: 4px }
+.brand span { border-radius: 5px; display: flex; padding: 2px; background: #90e3ce; color: #0b3a3c }
+.brand svg { width: 16px; height: 16px }
+#version { font-size: 11px; font-weight: 400; color: #a9bdc8; font-variant-numeric: tabular-nums }
 .brand svg { width: 24px; height: 24px; stroke-width: 2.3 }
 aside button { justify-content: start; gap: 11px }
 aside button:hover { background: #213745; color: #fff }
@@ -52,6 +54,10 @@ aside button:hover { background: #213745; color: #fff }
 #list button span, #tabs button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 footer { border-top: 1px solid #2b404c; padding: 10px 0 13px; margin-top: 8px; font-size: 13px }
 footer > button { width: 100% }
+.logTools { display: flex; align-items: center }
+.logTools #copyReport { flex: 1; min-width: 0; white-space: nowrap; padding-right: 2px }
+.logTools [data-action=logs] { padding: 8px }
+.logTools [data-action=logs]:hover { color: #b6f4e5 }
 .tools { justify-content: space-between; gap: 0 }
 .tools button { padding: 8px 9px 8px 12px }
 .tools button:last-child { gap: 6px; padding-left: 6px }
@@ -61,7 +67,17 @@ nav { padding: 0 6px; height: 34px; flex: none; background: #fff; border-bottom:
 #tabs { overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; scrollbar-color: #c4ced2 transparent }
 nav button { border-radius: 0; padding: 0 10px; gap: 6px }
 nav svg { width: 16px; height: 16px }
-.tab { flex: none; align-items: center; padding-right: 4px }
+.merged nav { padding-right: 0 }
+.merged .brand, .merged #dragRegion { -webkit-app-region: drag; app-region: drag; user-select: none }
+.merged #dragRegion { flex: 1 0 42px }
+#windowButtons { display: flex; flex: none; color: #354552 }
+#windowButtons button { padding: 0; width: 42px }
+#windowButtons svg { width: 14px; height: 14px; stroke-width: 1.2; pointer-events: none }
+#windowButtons button:hover { background: #e7edef }
+#windowButtons button:last-child:hover { background: #c42b1c; color: white }
+#windowButtons:not(.maximized) .restoreIcon, #windowButtons.maximized .maximizeIcon { display: none }
+.tab { flex: none; align-items: center; padding-right: 4px; max-width: 100% }
+.tab button:first-child { flex-shrink: 1; min-width: 0 }
 .tab button { padding: 0 5px 0 10px; height: 100%; max-width: 185px }
 .tab button:last-child { padding: 0; width: 24px; height: min(24px, 100%); border-radius: 4px }
 .tab button:last-child svg { width: 14px; height: 14px }
@@ -174,7 +190,7 @@ section { margin-top: clamp(30px, 7vh, 65px) }
   .sheet { padding: 0 16px }
   .row { min-height: 74px; padding: 12px 0; gap: 10px }
   section { margin-top: 25px }
-  .brand { min-height: 64px }
+  .brand { height: 32px; margin-bottom: 9px }
   .search { margin: 11px 0 }
   .art { display: none }
   #actions { margin-top: 14px }
@@ -183,6 +199,7 @@ section { margin-top: clamp(30px, 7vh, 65px) }
   nav { height: 32px }
 }
 @media (max-width: 820px) {
+  #windowButtons button { width: 36px }
   aside { padding: 0 10px }
   .tools button { gap: 5px; padding-inline: 6px }
   .row button { padding: 7px }

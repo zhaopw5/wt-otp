@@ -38,6 +38,7 @@ internal sealed class LoginFlow
     }
 
     private readonly bool _hasPassword; // 是否保存了密码（null 或空字符串 = 没存；不 Trim，含空格的密码算保存了）
+    private readonly bool _hasAuthenticator;
     private readonly string[] _pwdPatterns;
     private readonly string[] _otpPatterns;
     private readonly Func<DateTime> _now;
@@ -56,6 +57,7 @@ internal sealed class LoginFlow
     public bool OtpSent { get; private set; }
     /// <summary>见过“像密码提示”的行（不管有没有保存密码）——诊断用。</summary>
     public bool PasswordPromptSeen { get; private set; }
+    public bool OtpPromptSeen { get; private set; }
     public bool SessionEntered { get; private set; }
     public bool AuthRejected { get; private set; }
     /// <summary>认证被拒的具体原因（AuthRejected=true 时非空）。</summary>
@@ -115,6 +117,7 @@ internal sealed class LoginFlow
     {
         _now = now ?? (() => DateTime.UtcNow);
         _startedAt = _now();
+        _hasAuthenticator = profile.HasAuthenticator;
         _hasPassword = !string.IsNullOrEmpty(profile.Password); // 不 Trim：空串/空白串要区分开
         _pwdPatterns = (profile.PasswordPatterns.Count > 0 ? profile.PasswordPatterns : PromptDetector.DefaultPasswordPatterns.ToList())
             .Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
@@ -292,7 +295,7 @@ internal sealed class LoginFlow
                 // 档案没保存密码：识别到提示但不自动发（也不发空回车）→ 交给用户手输；
                 // 之后的验证码提示照常自动填；重复的密码提示也不当作“自动密码被拒”。
                 _textTail = "";
-                OnNotice?.Invoke($"password prompt seen (pattern={pwdPat}) but no password saved -> not injecting (user types it)");
+                OnNotice?.Invoke("password-manual");
                 return true;
             }
             if (PasswordSent)
@@ -305,7 +308,7 @@ internal sealed class LoginFlow
             {
                 // 自动填充窗口已过 / 已停填充：仍观察（单次密码提示不是“重复索取”，不算被拒），但绝不再发。
                 _textTail = "";
-                OnNotice?.Invoke($"password prompt seen (pattern={pwdPat}) after auto-fill stopped -> not injecting");
+                OnNotice?.Invoke("password-stopped");
                 return true;
             }
             _textTail = "";
@@ -316,6 +319,13 @@ internal sealed class LoginFlow
 
         // isOtp
         LastMatchedPattern = otpPat;
+        OtpPromptSeen = true;
+        if (!_hasAuthenticator)
+        {
+            _textTail = "";
+            OnNotice?.Invoke("otp-manual");
+            return true;
+        }
         if (OtpSent)
         {
             // 已发过验证码、又出现“像提示”的验证码行 → 认证被拒（普通 announcement 不在此列）。
@@ -327,7 +337,7 @@ internal sealed class LoginFlow
         {
             // 窗口已过：不再发验证码；单次验证码提示也不算被拒（用户可手动输入）。
             _textTail = "";
-            OnNotice?.Invoke($"otp prompt seen (pattern={otpPat}) after auto-fill stopped -> not injecting");
+            OnNotice?.Invoke("otp-stopped");
             return true;
         }
         _textTail = "";

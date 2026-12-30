@@ -5,14 +5,14 @@ using ImportStatus = Wtop.ProfileStore.ImportStatus;
 
 namespace Wtop.Gui;
 
-internal sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
     private readonly WorkspaceView _view = new() { Dock = DockStyle.Fill };
     private readonly Dictionary<string, TabSession> _sessions = new();
     private readonly System.Windows.Forms.Timer _loading = new() { Interval = 30000 };
     private readonly bool _openNew;
     private readonly string? _connect, _edit;
-    private bool _ready, _quitting;
+    private bool _ready, _quitting, _copyingReport;
     private Rectangle _windowBounds;
     private FormWindowState _windowState;
 
@@ -74,6 +74,7 @@ internal sealed class MainForm : Form
     {
         if (_quitting || IsDisposed) return;
         _loading.Stop();
+        SupportReport.Note("app", "view", "failed");
         _quitting = true;
         foreach (var session in _sessions.Values.ToArray()) session.Stop();
         MessageBox.Show(this, I18n.T("ui.viewError"), Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -105,8 +106,32 @@ internal sealed class MainForm : Form
     private void Notify(string key) => Send(new { type = "notice", key });
 
     private static Profile? GetProfile(string name)
-        => ProfileStore.IsValidName(name) && ProfileStore.TryReadSnapshot(name, out var snapshot, out _)
-            ? snapshot?.Profile : null;
+    {
+        var error = ProfileStore.SnapshotError.Invalid;
+        if (ProfileStore.IsValidName(name) && ProfileStore.TryReadSnapshot(name, out var snapshot, out error))
+            return snapshot?.Profile;
+        SupportReport.Note("list", "unreadable", error.ToString());
+        return null;
+    }
+
+    private async void CopyDiagnostics(string focus)
+    {
+        if (_copyingReport) return;
+        _copyingReport = true;
+        try
+        {
+            var report = await Task.Run(() => SupportReport.Build(focus));
+            if (_quitting || IsDisposed) return;
+            Clipboard.SetText(report);
+            Notify(Diag.Enabled ? "reportCopied" : "reportDisabled");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("gui", "diagnostic clipboard failed: " + Diag.ErrorSummary(ex));
+            Notify("reportFailed");
+        }
+        finally { _copyingReport = false; }
+    }
 
     private void RefreshProfiles(string? select = null)
     {
@@ -114,6 +139,7 @@ internal sealed class MainForm : Form
             ? Directory.EnumerateFiles(ProfileStore.ProfilesDir, "*.bin").Select(f => Path.GetFileNameWithoutExtension(f))
                 .Order(StringComparer.OrdinalIgnoreCase).ToArray() : [];
         var profiles = new List<object>();
+        SupportReport.Note("list", "found", count: names.Length);
         foreach (string name in names)
         {
             if (GetProfile(name) is not { } p) continue;
@@ -131,11 +157,15 @@ internal sealed class MainForm : Form
             profiles.Add(new {
                 destination,
                 name = p.Name, issuer = p.Issuer, account = p.Account,
-                saved = !string.IsNullOrEmpty(p.Password), period = p.Period,
+                saved = !string.IsNullOrEmpty(p.Password), period = p.HasAuthenticator ? p.Period : 0,
+                hasAuthenticator = p.HasAuthenticator,
                 canConnect = WorkspaceProtocol.IsSsh(spec), hasCommand = command.Length > 0
             });
         }
+        SupportReport.Note("list", "loaded", count: profiles.Count);
         Send(new { type = "profiles", profiles, select, unreadable = names.Length - profiles.Count,
+            merged = _merged, maximized = WindowState == FormWindowState.Maximized,
+            version = typeof(MainForm).Assembly.GetName().Version?.ToString(),
             language = I18n.Lang, labels = I18n.WorkspaceLabels() });
     }
 
@@ -153,6 +183,7 @@ internal sealed class MainForm : Form
             {
                 _loading.Stop();
                 _ready = true;
+                EnableTabFrame();
                 RefreshProfiles(_connect ?? _edit);
                 if (_openNew) Edit(null);
                 else if (_connect != null || _edit != null)
@@ -167,11 +198,24 @@ internal sealed class MainForm : Form
             if (!_ready) return;
             switch (type)
             {
+                case "window":
+                    if (_merged && FormBorderStyle != FormBorderStyle.None)
+                    {
+                        switch (TextOf("action"))
+                        {
+                            case "minimize": WindowState = FormWindowState.Minimized; break;
+                            case "maximize": WindowState = WindowState == FormWindowState.Maximized
+                                ? FormWindowState.Normal : FormWindowState.Maximized; break;
+                            case "close": Close(); break;
+                        }
+                    }
+                    return;
                 case "fullscreen":
                     SetFullScreen(root.GetProperty("enabled").GetBoolean());
                     return;
                 case "add": Edit(null); return;
                 case "import": Import(); return;
+                case "diagnostics": CopyDiagnostics(id); return;
                 case "refresh": RefreshProfiles(); Notify("refreshed"); return;
                 case "language":
                     string lang = I18n.Lang == "zh" ? "en" : "zh";
@@ -230,17 +274,20 @@ internal sealed class MainForm : Form
                     }
                     return;
                 case "edit": case "delete": case "code": case "connect":
+                    if (type == "connect") SupportReport.Note("connect", "request");
                     if (GetProfile(name) is not { } p) { RefreshProfiles(); Notify("missing"); return; }
                     if (type == "connect") Connect(p, TextOf("anchor"), TextOf("placement"));
                     else if (type == "edit") Edit(p);
                     else if (type == "code")
                     {
+                        if (!p.HasAuthenticator) { Notify("noAuthenticator"); return; }
                         Clipboard.SetText(Totp.TotpAt(p.Key, DateTimeOffset.UtcNow, p.Digits, p.Period, p.Algorithm));
                         Notify("codeCopied");
                     }
                     else if (Confirm(I18n.T("gui.confirmDelete", name)))
                     {
                         ProfileStore.Delete(name);
+                        SupportReport.Note("delete", "removed");
                         RefreshProfiles();
                         Notify("removed");
                     }
@@ -249,6 +296,7 @@ internal sealed class MainForm : Form
         }
         catch (Exception ex)
         {
+            SupportReport.Note("app", "failure", error: ex);
             Log.Error("gui", "action failed: " + Diag.ErrorSummary(ex));
             MessageBox.Show(this, I18n.T("ui.actionFailed", Diag.ErrorSummary(ex)), Text,
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -258,11 +306,12 @@ internal sealed class MainForm : Form
     private void Connect(Profile p, string anchor = "", string placement = "")
     {
         if (!WorkspaceProtocol.IsSsh(SshCommandLine.TryParse(p.BuildDefaultCommand())))
-        { Notify("unsupported"); return; }
+        { SupportReport.Note("connect", "refused", "unsupported"); Notify("unsupported"); return; }
         if (p.DesktopTmuxSession != null && _sessions.Values.Any(tab =>
             tab.Name.Equals(p.Name, StringComparison.OrdinalIgnoreCase)))
-        { Notify("workspaceBusy"); return; }
+        { SupportReport.Note("connect", "refused", "workspaceBusy"); Notify("workspaceBusy"); return; }
         var tab = new TabSession(p.Name, AppContext.BaseDirectory, Send, id => _sessions.Remove(id));
+        SupportReport.Note("connect", "accepted", settings: p, session: tab.Id);
         _sessions.Add(tab.Id, tab);
         // Echo the placement with its own result. Several opens may be in flight at once.
         if (!Diag.IsValidSessionId(anchor) || placement is not ("x" or "y" or "replace"))
@@ -273,22 +322,41 @@ internal sealed class MainForm : Form
 
     private void Import()
     {
+        int op = SupportReport.Begin("import");
         using var dialog = new OpenFileDialog { Title = I18n.T("gui.chooseImport"), Multiselect = true,
             Filter = I18n.T("ui.profileFiles") + " (*.bin)|*.bin", RestoreDirectory = true };
-        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        { SupportReport.Note("import", "cancelled", op: op); return; }
         var files = dialog.FileNames;
+        SupportReport.Note("import", "selected", op: op, count: files.Length);
         var results = new List<(string File, ImportStatus Status)>();
         string? selected = null;
         bool failed = false;
         foreach (var file in files)
         {
+            int index = results.Count + 1;
+            long start = Environment.TickCount64;
             ImportStatus status;
-            try { status = ProfileStore.TryImport(file); }
+            try
+            {
+                string? directory = Path.GetDirectoryName(file);
+                var sameFolder = string.Equals(directory, Path.GetFullPath(ProfileStore.ProfilesDir),
+                    StringComparison.OrdinalIgnoreCase);
+                string kind = string.Equals(Path.GetFileName(directory), "profiles", StringComparison.OrdinalIgnoreCase)
+                    ? string.Equals(Path.GetFileName(Path.GetDirectoryName(directory)), "data", StringComparison.OrdinalIgnoreCase)
+                        ? "data-profiles" : "profiles-folder"
+                    : "other-folder";
+                SupportReport.Note("import", "prepare", kind, op, index, sameFolder: sameFolder);
+                status = ProfileStore.TryImport(file, op, index);
+            }
             catch (Exception ex)
             {
+                SupportReport.Note("import", "unexpected", op: op, item: index, error: ex);
                 Log.Warn("gui", "unexpected import error: " + Diag.ErrorSummary(ex));
                 status = ImportStatus.Unexpected;
             }
+            SupportReport.Note("import", "result", status.ToString(), op, index,
+                duration: Environment.TickCount64 - start);
             results.Add((Path.GetFileName(file), status));
             Log.Info("gui", $"import item={results.Count}/{files.Length} status={status}");
             if (status is ImportStatus.Imported or ImportStatus.Recovered)
@@ -298,23 +366,36 @@ internal sealed class MainForm : Form
             else failed = true;
         }
         RefreshProfiles(selected);
+        SupportReport.Note("import", "complete", failed ? "failed" : "passed", op, count: files.Length);
         var groups = results.GroupBy(r => r.Status).Select(group =>
         {
             var names = string.Join(", ", group.Take(4).Select(r => r.File));
             if (group.Count() > 4) names += " …";
             return I18n.T("gui.import." + group.Key, group.Count()) + Environment.NewLine + names;
         });
-        MessageBox.Show(this, string.Join(Environment.NewLine + Environment.NewLine, groups),
+        var summary = string.Join(Environment.NewLine + Environment.NewLine, groups);
+        if (failed) summary += Environment.NewLine + Environment.NewLine + I18n.T("gui.importHelp");
+        MessageBox.Show(this, summary,
             I18n.T("ui.import"), MessageBoxButtons.OK, failed ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
     }
 
     private void Edit(Profile? current)
     {
-        using var dialog = new ProfileDialog(current);
-        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Result is not { } result) return;
+        int op = SupportReport.Begin(current == null ? "add" : "edit");
+        using var dialog = new ProfileDialog(current, op);
+        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Result is not { } result)
+        { SupportReport.Note("save", "cancelled", op: op); return; }
         bool changed = !string.Equals(result.Name, current?.Name, StringComparison.OrdinalIgnoreCase);
-        if (changed && ProfileStore.Exists(result.Name) && !Confirm(I18n.T("gui.confirmOverwrite", result.Name))) return;
-        ProfileStore.Save(result);
+        if (changed && ProfileStore.Exists(result.Name) && !Confirm(I18n.T("gui.confirmOverwrite", result.Name)))
+        { SupportReport.Note("save", "declined", "conflict", op); return; }
+        SupportReport.Note("save", "write", op: op, settings: result);
+        try { ProfileStore.Save(result); }
+        catch (Exception ex)
+        {
+            SupportReport.Note("save", "failed", op: op, error: ex);
+            throw;
+        }
+        SupportReport.Note("save", "saved", op: op);
         if (current is not null)
         {
             if (changed) ProfileStore.Delete(current.Name);
@@ -327,7 +408,7 @@ internal sealed class MainForm : Form
     private void MaybeSyncSharedKey(Profile oldProfile, Profile newProfile)
     {
         if (string.Equals(oldProfile.Secret, newProfile.Secret, StringComparison.Ordinal)) return;
-        if (string.IsNullOrEmpty(oldProfile.Secret)) return;
+        if (!oldProfile.HasAuthenticator || !newProfile.HasAuthenticator) return;
 
         var others = ProfileStore.LoadAll()
             .Where(p => !string.Equals(p.Name, newProfile.Name, StringComparison.OrdinalIgnoreCase)

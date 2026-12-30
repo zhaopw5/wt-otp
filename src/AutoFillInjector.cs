@@ -20,7 +20,7 @@ internal sealed class AutoFillInjector
     private readonly InjectionGate _gate = new();
     private readonly Func<byte[], WriteResult> _write;
     private readonly string _password;
-    private readonly Func<CancellationToken, string> _makeOtp;
+    private readonly Func<CancellationToken, string>? _makeOtp;
     private readonly Action<string> _info;
     private readonly Action<string> _warn;
     private readonly Action<string> _error;
@@ -30,7 +30,7 @@ internal sealed class AutoFillInjector
     private readonly List<Task> _tasks = new();
     private int _requestSeq;
 
-    public AutoFillInjector(LoginFlow flow, string? password, Func<CancellationToken, string> makeOtp,
+    public AutoFillInjector(LoginFlow flow, string? password, Func<CancellationToken, string>? makeOtp,
         Func<byte[], WriteResult> write,
         Action<string>? info = null, Action<string>? warn = null, Action<string>? error = null,
         string? sessionId = null, int attempt = 0)
@@ -155,6 +155,7 @@ internal sealed class AutoFillInjector
                 }
                 else if (step == LoginFlow.Step.SendOtp)
                 {
+                    if (_makeOtp == null) continue;
                     var reqId = NextRequestId();
                     AuthEvent(DiagEvent.AuthRequested, "otp", reqId, phase: "queued");
                     _info($"auth request: otp (request={reqId}) -> queued");
@@ -164,6 +165,11 @@ internal sealed class AutoFillInjector
                         try
                         {
                             var code = _makeOtp(_gate.Token);
+                            if (string.IsNullOrEmpty(code))
+                            {
+                                RecordDelivery("otp", reqId, WriteResult.NotStarted);
+                                return;
+                            }
                             b = Encoding.ASCII.GetBytes(code + "\r");
                             var r = _gate.TryWrite(_flow, () => _write(b));
                             RecordDelivery("otp", reqId, r);

@@ -140,6 +140,8 @@ void CheckImports(string home)
     Check(ProfileStore.PublishImport("sample", [1, 2]) == ImportStatus.Conflict &&
         File.ReadAllBytes(target).SequenceEqual(bytes), "never overwrite nonzero data");
     File.WriteAllBytes(target, new byte[bytes.Length]);
+    Check(!ProfileStore.TryReadSnapshot("sample", out _, out var error) &&
+        error == ProfileStore.SnapshotError.EmptyCopy, "detect a damaged import on the first list refresh");
     Check(ProfileStore.PublishImport("sample", bytes) == ImportStatus.Recovered &&
         File.ReadAllBytes(target).SequenceEqual(bytes), "recover a zero-filled previous import");
     var backup = Directory.GetFiles(ProfileStore.ProfilesDir, "sample.bin.*.bak").Single();
@@ -237,6 +239,7 @@ try
         finally { if (!tab.Task.IsCompleted) tab.Session.Stop(); }
     }
     CheckImports(home);
+    DesktopChecks.Run(home, Check);
     foreach (string name in new[] { "recover", "cancel" })
     {
         var tab = new EchoSession(name, home);

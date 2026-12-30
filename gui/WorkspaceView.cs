@@ -8,6 +8,7 @@ namespace Wtop.Gui;
 internal sealed class WorkspaceView : WebView2
 {
     private const string Page = "https://workspace.invalid/index.html";
+    public bool SupportsTitleDrag { get; private set; }
     private readonly Dictionary<string, string> _assets = Assembly.GetExecutingAssembly()
         .GetManifestResourceNames().Where(n => n.StartsWith("Workspace/"))
         .ToDictionary(n => "/" + n[10..].Replace('\\', '/'));
@@ -28,6 +29,16 @@ internal sealed class WorkspaceView : WebView2
         settings.IsZoomControlEnabled = false;
         settings.IsGeneralAutofillEnabled = false;
         settings.IsPasswordAutosaveEnabled = false;
+        try
+        {
+            settings.IsNonClientRegionSupportEnabled = true;
+            SupportsTitleDrag = settings.IsNonClientRegionSupportEnabled;
+        }
+        catch (Exception ex) when (ex is NotImplementedException or NotSupportedException
+            or System.Runtime.InteropServices.COMException)
+        {
+            SupportReport.Note("frame", "native", error: ex);
+        }
         bool navigated = false;
         core.NavigationStarting += (_, e) =>
         {

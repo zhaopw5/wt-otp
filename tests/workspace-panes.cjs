@@ -34,13 +34,14 @@ async function check(browser) {
     if (process.env.PANE_SHOTS) await page.screenshot({path: path.join(process.env.PANE_SHOTS, name + '.png')});
   };
   const profiles = ['alpha', 'beta', 'gamma', 'codes'].map(name => ({
-    name, account: 'demo', period: 30, canConnect: name !== 'codes'
+    name, account: 'demo', hasAuthenticator: name !== 'beta',
+    period: name === 'beta' ? 0 : 30, canConnect: name !== 'codes'
   }));
   async function load(language, extra = {}) {
     const bundle = JSON.parse(fs.readFileSync(path.join(root, 'locale', language + '.json')));
     const labels = Object.fromEntries(Object.entries(bundle).filter(([k]) => k.startsWith('ui.'))
       .map(([k, v]) => [k.slice(3), v]));
-    await send({type: 'profiles', profiles, language, labels, ...extra});
+    await send({type: 'profiles', profiles, language, labels, version: '2026.12.30.2', merged: true, ...extra});
   }
   const write = (id, value) => send({type: 'data', id, data: Buffer.from(value).toString('base64')});
   async function open(id, name, placement = {}) {
@@ -60,7 +61,21 @@ async function check(browser) {
     await flush();
   }
 
+  await load('zh', {profiles: [], merged: false});
+  assert(!await page.locator('#windowButtons').isVisible());
   await load('zh', {profiles: [], unreadable: 1});
+  await click('#copyReport');
+  assert.deepEqual((await messages('diagnostics')).at(-1), {type: 'diagnostics', id: ''});
+  assert(await page.locator('#windowButtons').isVisible());
+  await shot('empty-import');
+  for (const action of ['minimize', 'maximize', 'close']) {
+    await click('[data-window=' + action + ']');
+    assert.deepEqual((await messages('window')).at(-1), {type: 'window', action});
+  }
+  await send({type: 'windowState', maximized: true});
+  assert(await page.locator('.restoreIcon').isVisible());
+  await send({type: 'windowState', maximized: false});
+  assert(await page.locator('.maximizeIcon').isVisible());
   assert(await page.locator('#warning').isVisible());
   assert.match(await page.locator('[data-label=migrateText]').textContent(), /data\\profiles/);
   await click('#secondary');
@@ -70,9 +85,20 @@ async function check(browser) {
   await load('zh', {select: 'beta'});
   assert.equal(await page.locator('#filter').inputValue(), '');
   assert.equal(await page.locator('#list .selected').textContent(), 'beta');
+  assert(!await page.locator('#codeRow').isVisible());
+  assert(await page.evaluate(() => {
+    const brand = document.querySelector('.brand').getBoundingClientRect();
+    const nav = document.querySelector('nav').getBoundingClientRect();
+    return brand.y === nav.y && brand.height === nav.height;
+  }));
+  await shot('no-authenticator');
   assert(!await page.locator('#warning').isVisible());
   await load('zh', {select: 'alpha'});
+  assert(await page.locator('#codeRow').isVisible());
   await open('a', 'alpha');
+  await shot('first-tab');
+  await click('#copyReport');
+  assert.deepEqual((await messages('diagnostics')).at(-1), {type: 'diagnostics', id: 'a'});
   assert(await page.evaluate(() => {
     const nav = document.querySelector('nav'), bar = document.querySelector('.bar');
     return nav.offsetHeight <= 34 && bar.offsetHeight <= 28 &&
@@ -188,6 +214,8 @@ async function check(browser) {
   await page.setViewportSize({width: 1280, height: 760});
   await pane('c').locator('.surface').click();
   await send({type: 'exit', id: 'c', code: 255, hint: 'Reset', report: 'safe'});
+  await click('#diagnostics');
+  assert.deepEqual((await messages('diagnostics')).at(-1), {type: 'diagnostics', id: 'c'});
   await click('#retry');
   const retry = (await messages('connect')).at(-1);
   assert.equal(retry.placement, 'replace');
@@ -215,6 +243,11 @@ async function check(browser) {
   await page.setViewportSize({width: 760, height: 480});
   await flush();
   const strip = await page.locator('#tabs').boundingBox();
+  assert((await page.locator('#dragRegion').boundingBox()).width >= 40);
+  assert(await page.evaluate(() => ['nav', '.brand', '.logTools', '#copyReport'].every(selector => {
+    const el = document.querySelector(selector);
+    return el.scrollWidth <= el.clientWidth;
+  })), 'window controls and diagnostics must fit in the narrow layout');
   const selected = await page.locator('#tabs .selected').boundingBox();
   assert(selected.x >= strip.x && selected.x + selected.width <= strip.x + strip.width + 1,
     'the selected tab must stay visible after the window shrinks');

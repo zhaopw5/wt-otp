@@ -6,6 +6,7 @@ namespace Wtop.Gui;
 internal sealed class ProfileDialog : Form
 {
     private readonly Profile? _existing;
+    private readonly int _operation;
 
     public Profile? Result { get; private set; }
 
@@ -33,6 +34,7 @@ internal sealed class ProfileDialog : Form
     private readonly Label _lblAlgorithm = new();
     private readonly Label _lblCommand = new();
     private readonly Label _lblPassword = new();
+    private readonly CheckBox _authenticator = new() { AutoSize = true };
     private readonly CheckBox _advanced = new();
     private readonly CheckBox _keepAlive = new() { AutoSize = true };
     private readonly CheckBox _reconnect = new() { AutoSize = true };
@@ -45,9 +47,10 @@ internal sealed class ProfileDialog : Form
     private readonly Button _btnSave = new();
     private readonly Button _btnCancel = new();
 
-    public ProfileDialog(Profile? existing)
+    public ProfileDialog(Profile? existing, int operation)
     {
         _existing = existing;
+        _operation = operation;
 
         Font = new Font("Segoe UI", 9.5f);
         Text = existing is null ? I18n.T("gui.dlg.new") : I18n.T("gui.dlg.edit");
@@ -58,7 +61,7 @@ internal sealed class ProfileDialog : Form
         StartPosition = FormStartPosition.CenterParent;
         BackColor = Color.White;
         MinimumSize = new Size(580, 380);
-        ClientSize = new Size(716, Math.Min(510, Screen.FromControl(this).WorkingArea.Height - 90));
+        ClientSize = new Size(716, Math.Min(existing?.HasAuthenticator == true ? 544 : 315, Screen.FromControl(this).WorkingArea.Height - 90));
         _btnSave.BackColor = Color.FromArgb(26, 99, 94);
         _btnSave.ForeColor = Color.White;
         _btnSave.FlatStyle = FlatStyle.Flat;
@@ -94,6 +97,23 @@ internal sealed class ProfileDialog : Form
         AddRow(_lblName, _txtName);
         _txtCommand.PlaceholderText = "ssh user@host";
         AddRow(_lblCommand, _txtCommand);
+        _txtPassword.PlaceholderText = I18n.T("ui.optional");
+        _txtPassword.UseSystemPasswordChar = true;
+        AddRow(_lblPassword, _txtPassword);
+
+        _chkClear.AutoSize = true;
+        _chkClear.Visible = false; // Only offer removal when a password is stored.
+        _chkClear.Margin = new Padding(0, 0, 0, 4);
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        table.Controls.Add(_chkClear, 1, row);
+        row++;
+
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _authenticator.Text = I18n.T("gui.dlg.enableAuthenticator");
+        _authenticator.Checked = existing?.HasAuthenticator == true;
+        _authenticator.Margin = new Padding(0, 10, 0, 6);
+        table.Controls.Add(_authenticator, 1, row++);
+        int firstCodeRow = row;
         _txtSecret.UseSystemPasswordChar = true;
         _txtUri.UseSystemPasswordChar = true;
 
@@ -111,17 +131,7 @@ internal sealed class ProfileDialog : Form
         _lblCode.AutoSize = true;
         AddRow(_lblCodeCaption, _lblCode);
 
-        _txtPassword.PlaceholderText = I18n.T("ui.optional");
-        _txtPassword.UseSystemPasswordChar = true;
-        AddRow(_lblPassword, _txtPassword);
-
-        _chkClear.AutoSize = true;
-        _chkClear.Visible = false; // Only offer removal when a password is stored.
-        _chkClear.Margin = new Padding(0, 0, 0, 4);
-        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        table.Controls.Add(_chkClear, 1, row);
-        row++;
-
+        int afterCodeRow = row;
         table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _advanced.AutoSize = true;
         _advanced.Margin = new Padding(0, 14, 0, 8);
@@ -137,6 +147,7 @@ internal sealed class ProfileDialog : Form
         _txtCommand.TextChanged += (_, _) => UpdateKeepAlive();
         UpdateKeepAlive();
 
+        int firstAdvancedCodeRow = row;
         _numDigits.Minimum = 4;
         _numDigits.Maximum = 10;
         _numDigits.Value = 6;
@@ -158,26 +169,41 @@ internal sealed class ProfileDialog : Form
         // 实时算码预览：改完密钥/链接就能一眼核对是不是和 Aegis 上的一致，不用先保存再试登录。
         _txtPatterns.PlaceholderText = "verification code|passcode";
         AddRow(_lblPatterns, _txtPatterns);
+        int afterAdvancedCodeRow = row;
         _txtPwPatterns.PlaceholderText = "password:|password for";
         AddRow(_lblPwPatterns, _txtPwPatterns);
 
-        void ShowAdvancedFields()
+        void UpdateFields()
         {
             table.SuspendLayout();
             foreach (Control field in table.Controls)
-                if (table.GetRow(field) >= firstAdvancedRow) field.Visible = _advanced.Checked;
+            {
+                int index = table.GetRow(field);
+                if (index >= firstCodeRow && index < afterCodeRow)
+                    field.Visible = _authenticator.Checked;
+                if (index >= firstAdvancedRow)
+                    field.Visible = _advanced.Checked &&
+                        (index < firstAdvancedCodeRow || index >= afterAdvancedCodeRow || _authenticator.Checked);
+            }
             table.ResumeLayout(true);
+            _codeTimer.Enabled = _authenticator.Checked;
+            if (_authenticator.Checked) UpdateCodePreview();
+            int preferred = (_authenticator.Checked, _advanced.Checked) switch
+            {
+                (true, true) => 760, (true, false) => 544, (false, true) => 510, _ => 315
+            };
+            int height = Math.Min(preferred, Screen.FromControl(this).WorkingArea.Height - 90);
+            if (height > ClientSize.Height) ClientSize = new Size(ClientSize.Width, height);
         }
-        ShowAdvancedFields();
+        _authenticator.CheckedChanged += (_, _) =>
+        {
+            UpdateFields();
+            if (_authenticator.Checked) _txtUri.Focus();
+        };
         _advanced.CheckedChanged += (_, _) =>
         {
-            ShowAdvancedFields();
-            if (_advanced.Checked)
-            {
-                int height = Math.Min(680, Screen.FromControl(this).WorkingArea.Height - 90);
-                if (height > ClientSize.Height) ClientSize = new Size(ClientSize.Width, height);
-                table.ScrollControlIntoView(_txtPwPatterns);
-            }
+            UpdateFields();
+            if (_advanced.Checked) table.ScrollControlIntoView(_txtPwPatterns);
         };
 
         var buttons = new FlowLayoutPanel
@@ -212,7 +238,6 @@ internal sealed class ProfileDialog : Form
 
         _codeTimer.Interval = 500;
         _codeTimer.Tick += (_, _) => UpdateCodePreview();
-        _codeTimer.Start();
         FormClosed += (_, _) => _codeTimer.Dispose();
 
         if (existing is not null)
@@ -224,6 +249,7 @@ internal sealed class ProfileDialog : Form
         }
 
         ApplyTexts();
+        UpdateFields();
         Shown += (_, _) => _txtName.Focus();
     }
 
@@ -251,8 +277,6 @@ internal sealed class ProfileDialog : Form
         _lblPassword.Text = I18n.T("gui.dlg.password");
         _chkClear.Text = I18n.T("gui.dlg.clearPassword");
         _advanced.Text = I18n.T("gui.dlg.advanced");
-        // R4：当前版本断开后只支持手动重试（R1 证据规则下生产不会自动重连）；节点择优自 docs/02 起暂停。
-        // 两个开关只保留旧档案字段（保存时不改值），不再作为有效功能展示。
         _lblCodeCaption.Text = I18n.T("gui.dlg.code");
         _lblPatterns.Text = I18n.T("gui.dlg.patterns");
         _lblPwPatterns.Text = I18n.T("gui.dlg.pwPatterns");
@@ -278,10 +302,8 @@ internal sealed class ProfileDialog : Form
             _txtPatterns.Text = string.Join("|", p.Patterns);
             _txtPwPatterns.Text = string.Join("|", p.PasswordPatterns);
 
-            // 「双因子链接」一定要填上：按当前真正生效的参数（密钥/签发者/账号/位数/周期/算法）拼出规范 URI。
-            // 以前这里没填，编辑框一打开链接是空的（存的 Uri 也从不更新），改完一保存又可能被清空/盖回旧值。
-            // 链接里的 secret 同样脱敏显示（粘贴/保存的是明文，界面展示一律遮住中间）。
-            _txtUri.Text = Log.MaskUri(OtpAuthUri.Build(p.Issuer, p.Account, p.Secret, p.Digits, p.Period, p.Algorithm));
+            if (p.HasAuthenticator)
+                _txtUri.Text = Log.MaskUri(OtpAuthUri.Build(p.Issuer, p.Account, p.Secret, p.Digits, p.Period, p.Algorithm));
 
             if (!string.IsNullOrEmpty(p.Password))
             {
@@ -407,13 +429,13 @@ internal sealed class ProfileDialog : Form
         var name = _txtName.Text.Trim();
         if (!ProfileStore.IsValidName(name))
         {
-            Warn(I18n.T("gui.err.name"));
+            Warn("name", I18n.T("gui.err.name"));
             return;
         }
 
         // 链接栏里如果留着解析不了的文字（比如粘贴不完整），必须明确报错——
         // 绝不能悄悄沿用「密钥」栏里的旧密钥去保存（之前“保存成功但验证码还是旧的”就是这么来的）。
-        var uriText = _txtUri.Text.Trim();
+        var uriText = _authenticator.Checked ? _txtUri.Text.Trim() : "";
         if (uriText.Length > 0 && !Log.HasMask(uriText)) // 带 mask 的是我们自己的脱敏展示，不算用户输入
         {
             try
@@ -421,51 +443,59 @@ internal sealed class ProfileDialog : Form
                 var parsedUri = OtpAuthUri.Parse(uriText);
                 if (!OtpAuthUri.IsTotp(parsedUri))
                 {
-                    Warn(I18n.T("error.notTotp", parsedUri.Type));
+                    Warn("link", I18n.T("error.notTotp", parsedUri.Type));
                     return;
                 }
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                Warn(I18n.T("gui.err.badUri", ex.Message));
+                Warn("link", I18n.T("gui.err.needAuthenticator"));
                 return;
             }
         }
 
         var command = NullIfBlank(_txtCommand.Text);
+        if (command == null && !_authenticator.Checked)
+        {
+            Warn("empty", I18n.T("gui.err.needConnection"));
+            return;
+        }
         if (command is not null && !WorkspaceProtocol.IsSsh(SshCommandLine.TryParse(command)))
         {
-            Warn(I18n.T("ui.unsupported"));
+            Warn("command", I18n.T("ui.unsupported"));
             return;
         }
 
         string? session = _tmux.Enabled ? NullIfBlank(_tmux.Text) : null;
         if (session != null && !WorkspaceProtocol.ValidSessionName(session))
         {
-            Warn(I18n.T("gui.err.tmux"));
+            Warn("session", I18n.T("gui.err.tmux"));
             return;
         }
 
-        var secretText = CurrentSecret();
-        byte[] key;
-        try
+        var secret = "";
+        if (_authenticator.Checked)
         {
-            key = Totp.Base32Decode(secretText);
+            secret = OtpAuthUri.NormalizeSecret(CurrentSecret());
+            try
+            {
+                var key = Totp.Base32Decode(secret);
+                if (key.Length == 0) throw new FormatException();
+                Array.Clear(key);
+            }
+            catch (FormatException)
+            {
+                Warn("secret", I18n.T("gui.err.needAuthenticator"));
+                return;
+            }
         }
-        catch (Exception ex)
-        {
-            Warn(I18n.T("gui.err.secret", ex.Message));
+        else if (_existing?.HasAuthenticator == true &&
+            MessageBox.Show(this, I18n.T("gui.dlg.removeAuthenticator"), Text, MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return;
-        }
-        if (key.Length == 0)
-        {
-            Warn(I18n.T("gui.err.secret", "empty"));
-            return;
-        }
 
-        var issuer = _txtIssuer.Text.Trim();
-        var account = _txtAccount.Text.Trim();
-        var secret = OtpAuthUri.NormalizeSecret(secretText);
+        var issuer = _authenticator.Checked ? _txtIssuer.Text.Trim() : "";
+        var account = _authenticator.Checked ? _txtAccount.Text.Trim() : "";
         var digits = (int)_numDigits.Value;
         var period = (int)_numPeriod.Value;
         var algorithm = _cmbAlgo.SelectedItem as string ?? Totp.DefaultAlgorithm;
@@ -473,8 +503,7 @@ internal sealed class ProfileDialog : Form
         var profile = new Profile
         {
             Name = name,
-            // 保存的链接永远用字段重算一遍：和实际生效的密钥/参数严格一致，不会过期、不会被清空。
-            Uri = OtpAuthUri.Build(issuer, account, secret, digits, period, algorithm),
+            Uri = _authenticator.Checked ? OtpAuthUri.Build(issuer, account, secret, digits, period, algorithm) : "",
             Issuer = issuer,
             Account = account,
             Secret = secret,
@@ -487,7 +516,7 @@ internal sealed class ProfileDialog : Form
             DesktopTmuxSession = session,
             Host = command is null ? null : _existing?.Host,
             User = command is null ? null : _existing?.User,
-            Patterns = SplitList(_txtPatterns.Text),
+            Patterns = _authenticator.Checked ? SplitList(_txtPatterns.Text) : [],
             PasswordPatterns = SplitList(_txtPwPatterns.Text),
             AutoReconnect = _existing?.AutoReconnect ?? true,
             NodeOptimize = _existing?.NodeOptimize ?? false,
@@ -520,6 +549,9 @@ internal sealed class ProfileDialog : Form
     private static List<string> SplitList(string s) =>
         s.Split(new[] { '|', ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
 
-    private void Warn(string message) =>
+    private void Warn(string reason, string message)
+    {
+        SupportReport.Note("save", "validate", reason, _operation);
         MessageBox.Show(this, message, I18n.T("gui.errorTitle"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
 }

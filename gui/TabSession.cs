@@ -27,6 +27,7 @@ internal sealed class TabSession(string name, string directory, Action<object> s
 
     public async Task RunAsync(int columns, int rows)
     {
+        long startedAt = Environment.TickCount64;
         Diag.Event(Id, 0, DiagEvent.Requested, new DiagFields {
             Target = Name, Source = "gui", Phase = "initiated", CommandKind = "unknown",
             Mode = "conpty", Route = "unknown", Trusted = false });
@@ -39,6 +40,7 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             _trace = WorkspaceProtocol.TraceFile(_worker.StartInfo.Environment[WorkspaceProtocol.TraceToken]!);
             if (!_worker.Start()) throw new InvalidOperationException();
             _started = true;
+            SupportReport.Note("worker", "started", session: Id);
             Task writer = WriteAsync(_worker.StandardInput.BaseStream);
             var output = ReadAsync(_worker.StandardOutput.BaseStream);
             var status = ReadStatusAsync(_worker.StandardError);
@@ -52,11 +54,13 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             {
                 send(new { type = "checking", id = Id });
                 _check = await WorkspaceProtocol.CheckAsync(directory, _stop.Token);
+                SupportReport.Note("worker", "check", _check, session: Id);
                 if (_hint == TerminalHint.None) _hint = TerminalHint.NoText;
             }
         }
         catch (Exception ex)
         {
+            SupportReport.Note("worker", "failed", session: Id, error: ex);
             Log.Error("gui", "worker failed: " + Diag.ErrorSummary(ex));
             _reason = "startFailed";
             Diag.Event(Id, 0, DiagEvent.SessionEnded, new DiagFields {
@@ -68,6 +72,10 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             _worker.Dispose();
             _credits.Dispose();
             _stop.Dispose();
+            SupportReport.Note("worker", "exit", _reason.Length == 0 ? _hint.ToString() : _reason,
+                session: Id, exit: exit, duration: Environment.TickCount64 - startedAt,
+                count: Generation, bytes: _received, visible: _visible, mode: _mode);
+            if (_unexpectedError) SupportReport.Note("worker", "extra-stderr", _errorHint.ToString(), session: Id);
             Diag.ReleaseSessionClock(Id);
             finished(Id);
             string report = $"version={typeof(WorkspaceProtocol).Assembly.GetName().Version} session={Id} exit={exit} retries={Generation} mode={_mode} receivedBytes={_received} visibleText={_visible} extraStderr={_unexpectedError} hint={_hint} localCheck={_check} worker={(_reason.Length > 0 ? _reason : "started")}";
@@ -207,6 +215,7 @@ internal sealed class TabSession(string name, string directory, Action<object> s
                             !int.TryParse(parts[2], out int limit) || next < 1 || next > limit || limit > 5)
                         { FailPipe(); return; }
                         Retrying = true;
+                        SupportReport.Note("worker", "retrying", session: Id, count: next, duration: wait);
                         send(new { type = "retrying", id = Id, wait, next, limit });
                         await Task.Delay(wait, _stop.Token);
                         send(new { type = "restarting", id = Id });
@@ -226,10 +235,12 @@ internal sealed class TabSession(string name, string directory, Action<object> s
                             _hint = _errorHint = TerminalHint.None;
                             Resize(_cols, _rows);
                         }
+                        SupportReport.Note("worker", "running", session: Id, mode: _mode, count: Generation);
                         send(new { type = "running", id = Id, mode = _mode, generation = Generation });
                         break;
                     case WorkspaceProtocol.Visible:
                         _visible = true;
+                        SupportReport.Note("worker", "visible", session: Id);
                         send(new { type = "visible", id = Id });
                         break;
                     case string value when value.StartsWith(WorkspaceProtocol.HintPrefix, StringComparison.Ordinal):

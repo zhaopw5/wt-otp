@@ -40,20 +40,36 @@
   <symbol id="i-detach" viewBox="0 0 24 24"><path d="M10 5H4v15h15v-6M12 12l9-9M14 3h7v7"/></symbol>
 </svg>
 <aside>
-  <div class="brand"><span><svg><use href="#i-prompt"/></svg></span>wt-otp</div>
+  <div class="brand"><span><svg><use href="#i-prompt"/></svg></span>wt-otp<small id="version"></small></div>
   <button class="create" data-action="add"><svg><use href="#i-add"/></svg><span data-label="add"></span></button>
   <div class="search"><svg><use href="#i-find"/></svg><input id="filter" type="search" autocomplete="off" spellcheck="false"></div>
   <div class="section"><b data-label="profiles"></b><span id="count"></span><button data-action="refresh" data-title="refresh"><svg><use href="#i-reload"/></svg></button></div>
   <div id="list"></div>
   <footer>
     <button data-action="import"><svg><use href="#i-import"/></svg><span data-label="import"></span></button>
-    <button data-action="logs"><svg><use href="#i-logs"/></svg><span data-label="logs"></span></button>
+    <div class="logTools">
+      <button id="copyReport" data-title="reportHint"><svg><use href="#i-copy"/></svg><span data-label="copyDiagnostics"></span></button>
+      <button data-action="logs" data-title="logs"><svg><use href="#i-logs"/></svg></button>
+    </div>
     <div class="tools"><button data-action="folder"><svg><use href="#i-folder"/></svg><span data-label="folder"></span></button>
     <button data-action="language"><svg><use href="#i-lang"/></svg><span data-label="language"></span></button></div>
   </footer>
 </aside>
 <main>
-  <nav><button id="expand" hidden><svg><use href="#i-home"/></svg></button><button id="home"><svg><use href="#i-server"/></svg><span data-label="home"></span></button><div id="tabs"></div></nav>
+  <nav>
+    <button id="expand" hidden><svg><use href="#i-home"/></svg></button>
+    <button id="home"><svg><use href="#i-server"/></svg><span data-label="home"></span></button>
+    <div id="tabs"></div>
+    <div id="dragRegion" aria-hidden="true"></div>
+    <div id="windowButtons" hidden>
+      <button data-window="minimize" data-title="minimize"><svg viewBox="0 0 16 16"><path d="M2 8h12"/></svg></button>
+      <button data-window="maximize" data-title="maximize"><svg viewBox="0 0 16 16">
+        <path class="maximizeIcon" d="M2.5 2.5h11v11h-11z"/>
+        <path class="restoreIcon" d="M2.5 5.5h8v8h-8z M5.5 5.5v-3h8v8h-3"/>
+      </svg></button>
+      <button data-window="close" data-title="closeWindow"><svg viewBox="0 0 16 16"><path d="m2.5 2.5 11 11m0-11-11 11"/></svg></button>
+    </div>
+  </nav>
   <article id="desk">
     <div class="inner">
       <p id="warning" role="alert" hidden></p>
@@ -88,7 +104,7 @@
       <section id="info">
         <div class="section-title"><h2 data-label="authentication"></h2><button class="danger" data-action="delete" data-title="delete"><svg><use href="#i-trash"/></svg></button></div>
         <div class="sheet">
-          <div class="row"><svg><use href="#i-key"/></svg><div><b data-label="otp"></b><small id="period"></small></div>
+          <div class="row" id="codeRow"><svg><use href="#i-key"/></svg><div><b data-label="otp"></b><small id="period"></small></div>
           <button data-action="code"><svg><use href="#i-copy"/></svg><span data-label="copyCode"></span></button></div>
           <div class="row"><svg><use href="#i-lock"/></svg><div><b data-label="password"></b><small id="pwDetail"></small></div>
           <button data-action="edit"><svg><use href="#i-edit"/></svg><span data-label="manage"></span></button></div>
