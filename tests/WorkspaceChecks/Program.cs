@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using Wtop;
 using Wtop.Gui;
+using ImportStatus = Wtop.ProfileStore.ImportStatus;
 
 if (Path.GetFileName(Environment.ProcessPath) == "ssh.exe" && Environment.GetEnvironmentVariable("WORKSPACE_CHECK_ROOT") is { } scratch)
     return WindowsChecks.RunLocalClient(scratch, args);
@@ -108,6 +109,62 @@ void Reject<T>(Action action) where T : Exception
     throw new InvalidOperationException("Expected " + typeof(T).Name);
 }
 
+void CheckImports(string home)
+{
+    foreach (var lang in I18n.SupportedLangs)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "locale", lang + ".json");
+        using var labels = JsonDocument.Parse(File.ReadAllBytes(path));
+        foreach (var result in Enum.GetValues<ImportStatus>())
+        {
+            var message = labels.RootElement.GetProperty("gui.import." + result).GetString();
+            Check(message != null && string.Format(message, 31).Contains("31"), "localized import status " + result);
+        }
+    }
+    var legacy = Directory.CreateDirectory(Path.Combine(home, "old app", "data", "profiles")).FullName;
+    var source = Path.Combine(legacy, "sample.bin");
+    var target = Path.Combine(ProfileStore.ProfilesDir, "sample.bin");
+    Check(ProfileStore.TryImport(source) == ImportStatus.CannotRead, "missing original");
+    Check(ProfileStore.TryImport(Path.Combine(legacy, "sample (1).bin")) == ImportStatus.InvalidFile,
+        "copied file with a changed name");
+    File.WriteAllBytes(source, new byte[1_048_577]);
+    Check(ProfileStore.TryImport(source) == ImportStatus.InvalidFile, "oversized source");
+    File.WriteAllBytes(source, new byte[32]);
+    Check(ProfileStore.TryImport(source) == ImportStatus.EmptyCopy && !File.Exists(target),
+        "never install a zero-filled source");
+    var bytes = "opaque sample"u8.ToArray();
+    Reject<InvalidDataException>(() => ProfileStore.PublishImport("sample", new byte[bytes.Length]));
+    Check(ProfileStore.PublishImport("sample", bytes) == ImportStatus.Imported &&
+        File.ReadAllBytes(target).SequenceEqual(bytes), "copy exact bytes");
+    Check(ProfileStore.PublishImport("sample", bytes) == ImportStatus.AlreadyHere, "idempotent import");
+    Check(ProfileStore.PublishImport("sample", [1, 2]) == ImportStatus.Conflict &&
+        File.ReadAllBytes(target).SequenceEqual(bytes), "never overwrite nonzero data");
+    File.WriteAllBytes(target, new byte[bytes.Length]);
+    Check(ProfileStore.PublishImport("sample", bytes) == ImportStatus.Recovered &&
+        File.ReadAllBytes(target).SequenceEqual(bytes), "recover a zero-filled previous import");
+    var backup = Directory.GetFiles(ProfileStore.ProfilesDir, "sample.bin.*.bak").Single();
+    Check(File.ReadAllBytes(backup).SequenceEqual(new byte[bytes.Length]) &&
+        Directory.GetFiles(ProfileStore.ProfilesDir, "*.tmp").Length == 0, "preserve only the damaged backup");
+    if (OperatingSystem.IsWindows())
+    {
+        ProfileStore.Save(new Profile { Name = "sample", Command = "ssh example.invalid" });
+        File.Move(target, source, overwrite: true);
+        var original = File.ReadAllBytes(source);
+        Check(ProfileStore.TryImport(source) == ImportStatus.Imported &&
+            File.ReadAllBytes(target).SequenceEqual(original), "decryption must not erase published ciphertext");
+        Check(ProfileStore.TryImport(source) == ImportStatus.AlreadyHere, "repeat encrypted import");
+        File.WriteAllBytes(target, new byte[original.Length]);
+        Check(ProfileStore.TryImport(source) == ImportStatus.Recovered &&
+            ProfileStore.Load("sample").Command == "ssh example.invalid" &&
+            File.ReadAllBytes(source).SequenceEqual(original), "repair and reopen encrypted connection");
+        var wrong = Path.Combine(legacy, "wrong.bin");
+        File.Copy(source, wrong);
+        Check(ProfileStore.TryImport(wrong) == ImportStatus.NameMismatch && !ProfileStore.Exists("wrong"),
+            "reject mismatched encrypted names");
+    }
+    else Console.WriteLine("SKIP Windows encrypted connection import");
+}
+
 var home = Directory.CreateTempSubdirectory("workspace-tests-").FullName;
 try
 {
@@ -179,6 +236,7 @@ try
         }
         finally { if (!tab.Task.IsCompleted) tab.Session.Stop(); }
     }
+    CheckImports(home);
     foreach (string name in new[] { "recover", "cancel" })
     {
         var tab = new EchoSession(name, home);

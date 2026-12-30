@@ -36,11 +36,11 @@ async function check(browser) {
   const profiles = ['alpha', 'beta', 'gamma', 'codes'].map(name => ({
     name, account: 'demo', period: 30, canConnect: name !== 'codes'
   }));
-  async function load(language) {
+  async function load(language, extra = {}) {
     const bundle = JSON.parse(fs.readFileSync(path.join(root, 'locale', language + '.json')));
     const labels = Object.fromEntries(Object.entries(bundle).filter(([k]) => k.startsWith('ui.'))
       .map(([k, v]) => [k.slice(3), v]));
-    await send({type: 'profiles', profiles, language, labels});
+    await send({type: 'profiles', profiles, language, labels, ...extra});
   }
   const write = (id, value) => send({type: 'data', id, data: Buffer.from(value).toString('base64')});
   async function open(id, name, placement = {}) {
@@ -60,7 +60,18 @@ async function check(browser) {
     await flush();
   }
 
-  await load('zh');
+  await load('zh', {profiles: [], unreadable: 1});
+  assert(await page.locator('#warning').isVisible());
+  assert.match(await page.locator('[data-label=migrateText]').textContent(), /data\\profiles/);
+  await click('#secondary');
+  await click('[data-action=import]');
+  assert.equal((await messages('import')).length, 2);
+  await page.locator('#filter').fill('hidden');
+  await load('zh', {select: 'beta'});
+  assert.equal(await page.locator('#filter').inputValue(), '');
+  assert.equal(await page.locator('#list .selected').textContent(), 'beta');
+  assert(!await page.locator('#warning').isVisible());
+  await load('zh', {select: 'alpha'});
   await open('a', 'alpha');
   assert(await page.evaluate(() => {
     const nav = document.querySelector('nav'), bar = document.querySelector('.bar');

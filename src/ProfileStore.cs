@@ -267,27 +267,113 @@ public static class ProfileStore
         return Decrypt(File.ReadAllBytes(path));
     }
 
-    // Only import a locally decryptable file with a matching name, never replace an existing profile.
+    public enum ImportStatus
+    {
+        Imported, Recovered, AlreadyHere, Conflict, InvalidFile, EmptyCopy,
+        CannotRead, CannotDecrypt, NameMismatch, CannotWrite, VerificationFailed, Unexpected
+    }
+
     public static string Import(string path)
     {
+        var status = TryImport(path);
+        if (status is ImportStatus.Imported or ImportStatus.Recovered)
+            return Path.GetFileNameWithoutExtension(path);
+        if (status is ImportStatus.InvalidFile or ImportStatus.EmptyCopy or ImportStatus.NameMismatch)
+            throw new InvalidDataException($"Invalid profile file ({status})");
+        throw new IOException($"Profile not imported ({status})");
+    }
+
+    private static byte[] ReadImportFile(string path)
+    {
+        using var stream = File.OpenRead(path);
+        long length = stream.Length;
+        if (length > 1_048_576) throw new InvalidDataException("Profile file too large");
+        var bytes = new byte[length];
+        stream.ReadExactly(bytes);
+        return bytes;
+    }
+
+    public static ImportStatus TryImport(string path)
+    {
         string name = Path.GetFileNameWithoutExtension(path);
-        if (!IsValidName(name) || !Path.GetExtension(path).Equals(".bin", StringComparison.OrdinalIgnoreCase)
-            || new FileInfo(path).Length > 1_048_576)
-            throw new InvalidDataException("Invalid profile file");
-        byte[] bytes = File.ReadAllBytes(path);
-        var profile = Decrypt(bytes);
+        if (!IsValidName(name) || !Path.GetExtension(path).Equals(".bin", StringComparison.OrdinalIgnoreCase))
+            return ImportStatus.InvalidFile;
+
+        byte[] bytes;
+        try { bytes = ReadImportFile(path); }
+        catch (InvalidDataException) { return ImportStatus.InvalidFile; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return ImportStatus.CannotRead; }
+        if (!bytes.AsSpan().ContainsAnyExcept((byte)0)) return ImportStatus.EmptyCopy;
+
+        // Unprotect clears its input. Validate a copy and publish only the original ciphertext.
+        Profile profile;
+        try { profile = Decrypt(bytes.ToArray()); }
+        catch (InvalidOperationException) { return ImportStatus.CannotDecrypt; }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return ImportStatus.InvalidFile; }
         if (!string.Equals(profile.Name, name, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("Mismatched profile");
+            return ImportStatus.NameMismatch;
+
+        try
+        {
+            var status = PublishImport(name, bytes);
+            if (status == ImportStatus.Conflict) return status;
+            var expected = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+            return TryReadSnapshot(name, out var snapshot, out _) && snapshot!.Version == expected
+                ? status : ImportStatus.VerificationFailed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return ImportStatus.CannotWrite; }
+    }
+
+    internal static ImportStatus PublishImport(string name, byte[] bytes)
+    {
+        if (!IsValidName(name) || !bytes.AsSpan().ContainsAnyExcept((byte)0))
+            throw new InvalidDataException("Invalid import data");
         Directory.CreateDirectory(ProfilesDir);
-        string temp = Path.Combine(ProfilesDir, Path.GetRandomFileName());
+        var target = PathFor(name);
+        var temp = Path.Combine(ProfilesDir, Guid.NewGuid().ToString("N") + ".tmp");
+        bool repair = File.Exists(target);
+        if (repair)
+        {
+            byte[] existing;
+            try { existing = ReadImportFile(target); }
+            catch (InvalidDataException) { return ImportStatus.Conflict; }
+            if (bytes.AsSpan().SequenceEqual(existing)) return ImportStatus.AlreadyHere;
+            // Older imports left a nonempty file filled entirely with zeros.
+            if (!IsDamagedCopy(existing)) return ImportStatus.Conflict;
+        }
+
+        string? restoreOnFailure = null;
         try
         {
             using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
                 file.Write(bytes);
-            File.Move(temp, PathFor(name), overwrite: false);
+                file.Flush(flushToDisk: true);
+            }
+            if (repair)
+            {
+                var saved = target + "." + Guid.NewGuid().ToString("N") + ".bak";
+                File.Move(target, saved, overwrite: false);
+                restoreOnFailure = saved;
+                // Recheck the file actually moved in case another writer changed it.
+                if (!IsDamagedCopy(ReadImportFile(saved))) return ImportStatus.Conflict;
+            }
+            File.Move(temp, target, overwrite: false);
+            restoreOnFailure = null;
+            return repair ? ImportStatus.Recovered : ImportStatus.Imported;
         }
-        finally { File.Delete(temp); }
-        return name;
+        finally
+        {
+            try
+            {
+                if (restoreOnFailure != null && !File.Exists(target))
+                    File.Move(restoreOnFailure, target, overwrite: false);
+            }
+            finally { File.Delete(temp); }
+        }
+
+        static bool IsDamagedCopy(byte[] content) =>
+            content.Length > 0 && !content.AsSpan().ContainsAnyExcept((byte)0);
     }
 
     private static Profile Decrypt(byte[] sealedBytes)

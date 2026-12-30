@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using ImportStatus = Wtop.ProfileStore.ImportStatus;
 
 namespace Wtop.Gui;
 
@@ -116,6 +117,7 @@ internal sealed class MainForm : Form
         foreach (string name in names)
         {
             if (GetProfile(name) is not { } p) continue;
+            if (string.Equals(select, p.Name, StringComparison.OrdinalIgnoreCase)) select = p.Name;
             var command = p.BuildDefaultCommand();
             var spec = SshCommandLine.TryParse(command);
             // Whitelist metadata. Never serialize a profile, password, seed or command line to the renderer.
@@ -271,18 +273,39 @@ internal sealed class MainForm : Form
 
     private void Import()
     {
-        using var dialog = new OpenFileDialog { Title = I18n.T("ui.import"), Multiselect = true,
+        using var dialog = new OpenFileDialog { Title = I18n.T("gui.chooseImport"), Multiselect = true,
             Filter = I18n.T("ui.profileFiles") + " (*.bin)|*.bin", RestoreDirectory = true };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        int imported = 0;
+        var files = dialog.FileNames;
+        var results = new List<(string File, ImportStatus Status)>();
         string? selected = null;
-        foreach (var file in dialog.FileNames)
+        bool failed = false;
+        foreach (var file in files)
         {
-            try { selected = ProfileStore.Import(file); imported++; }
-            catch (Exception ex) { Log.Warn("gui", "import skipped: " + Diag.ErrorSummary(ex)); }
+            ImportStatus status;
+            try { status = ProfileStore.TryImport(file); }
+            catch (Exception ex)
+            {
+                Log.Warn("gui", "unexpected import error: " + Diag.ErrorSummary(ex));
+                status = ImportStatus.Unexpected;
+            }
+            results.Add((Path.GetFileName(file), status));
+            Log.Info("gui", $"import item={results.Count}/{files.Length} status={status}");
+            if (status is ImportStatus.Imported or ImportStatus.Recovered)
+                selected = Path.GetFileNameWithoutExtension(file);
+            else if (status == ImportStatus.AlreadyHere)
+                selected ??= Path.GetFileNameWithoutExtension(file);
+            else failed = true;
         }
         RefreshProfiles(selected);
-        MessageBox.Show(this, I18n.T("ui.importSummary", imported, dialog.FileNames.Length - imported), Text);
+        var groups = results.GroupBy(r => r.Status).Select(group =>
+        {
+            var names = string.Join(", ", group.Take(4).Select(r => r.File));
+            if (group.Count() > 4) names += " …";
+            return I18n.T("gui.import." + group.Key, group.Count()) + Environment.NewLine + names;
+        });
+        MessageBox.Show(this, string.Join(Environment.NewLine + Environment.NewLine, groups),
+            I18n.T("ui.import"), MessageBoxButtons.OK, failed ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
     }
 
     private void Edit(Profile? current)
