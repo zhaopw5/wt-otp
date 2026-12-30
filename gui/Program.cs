@@ -15,15 +15,8 @@ internal static class Program
         Application.ThreadException += (_, e) => LogCrash(e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => LogCrash(e.ExceptionObject as Exception);
 
-        try
-        {
-            var config = ConfigStore.Load();
-            I18n.Load(config.Lang);
-        }
-        catch
-        {
-            I18n.Load(I18n.FallbackLang);
-        }
+        var config = ConfigStore.Load();
+        I18n.Load(config.Lang);
 
         bool openNew = false;
         string? connectName = null;
@@ -53,7 +46,7 @@ internal static class Program
         {
             SupportReport.Note("app", "startup", string.IsNullOrWhiteSpace(
                 Environment.GetEnvironmentVariable("WTOP_HOME")) ? "default" : "custom");
-            Application.Run(new MainForm(openNew, connectName, editName));
+            Application.Run(new MainForm(openNew, connectName, editName, config));
         }
         finally
         {

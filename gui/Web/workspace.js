@@ -42,10 +42,8 @@ function windowState(maximized) {
   toggle.title = label(maximized ? 'restoreWindow' : 'maximize');
   toggle.setAttribute('aria-label', toggle.title);
 }
-function loadProfiles(m) {
-  closePicker();
+function setLanguage(m) {
   labels = m.labels;
-  profiles = m.profiles;
   document.documentElement.lang = m.language;
   document.querySelectorAll('[data-label]').forEach(el => el.textContent = label(el.dataset.label));
   document.querySelectorAll('[data-title]').forEach(el => {
@@ -53,13 +51,21 @@ function loadProfiles(m) {
     el.setAttribute('aria-label', el.title);
   });
   $('#filter').placeholder = label('search');
+  $('#filter').setAttribute('aria-label', label('search'));
+  windowState($('#windowButtons').classList.contains('maximized'));
+  text('#warning', label('unreadable').replace('{0}', $('#warning').dataset.count));
+}
+function loadProfiles(m) {
+  closePicker();
+  profiles = m.profiles;
+  $('#warning').dataset.count = m.unreadable || 0;
+  $('#warning').hidden = !m.unreadable;
+  setLanguage(m);
+  if (!$('#settings').open) loadSettings(m.settings);
   document.body.classList.toggle('merged', Boolean(m.merged));
   $('#windowButtons').hidden = !m.merged;
   text('#version', m.merged ? m.version : '');
   windowState(m.maximized);
-  $('#filter').setAttribute('aria-label', label('search'));
-  $('#warning').hidden = !m.unreadable;
-  text('#warning', label('unreadable').replace('{0}', m.unreadable));
   if (m.select) {
     selected = m.select;
     $('#filter').value = '';
@@ -124,6 +130,8 @@ function drawTabs() {
     if (!tab.strip) {
       const el = document.createElement('div');
       const select = button(tab.name, () => activate(id));
+      el.dataset.id = id;
+      allowTabDrag(el, select);
       select.ondblclick = () => toggleScreen(id);
       select.append(span('', 'dot'), span(tab.name), span(String(tab.number), 'index'));
       const close = button('', () => post('close', {id}));
@@ -137,7 +145,7 @@ function drawTabs() {
     if (active && id !== active && layout.root(id) === layout.root(active)) el.classList.add('sibling');
     const [select, close] = el.children;
     const caption = label('tab').replace('{0}', tab.number) + ' · ' + tab.name;
-    select.title = caption + ' · ' + label(tab.state);
+    select.title = caption + ' · ' + label(tab.state) + ' · ' + label('dragTab');
     select.setAttribute('aria-label', select.title);
     select.firstChild.className = 'dot ' + tab.state;
     close.title = label('close') + ' · ' + caption;
@@ -146,6 +154,7 @@ function drawTabs() {
   revealTab();
 }
 function revealTab() {
+  if (tabDrag) return;
   tabs.get(active)?.strip.scrollIntoView({block: 'nearest', inline: 'nearest'});
 }
 function render() {
@@ -213,13 +222,13 @@ function paste() {
 }
 function openTab(m) {
   if (tabs.has(m.id)) return;
+  finishTabDrag();
   closePicker();
   const term = new Terminal({
-    cols: 100, rows: 30, cursorBlink: true, cursorStyle: 'bar', scrollback: 5000,
-    fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace', fontSize: 15,
+    cols: 100, rows: 30, scrollback: 5000,
+    fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace',
     lineHeight: 1.12, allowProposedApi: false, allowTransparency: false,
-    theme: {background: '#0f1923', foreground: '#deebf2', cursor: '#93f6d8',
-      selectionBackground: '#315267', blue: '#70aff6', green: '#72dfb9', red: '#ff9287'}
+    ...terminalOptions()
   });
   const addon = new FitAddon.FitAddon();
   term.loadAddon(addon);
@@ -251,6 +260,7 @@ function openTab(m) {
 }
 function receive({data: m}) {
   if (m.type === 'profiles') return loadProfiles(m);
+  if (m.type === 'settingsSaved' || m.type === 'settingsFailed') return settingsResult(m);
   if (m.type === 'windowState') return windowState(m.maximized);
   if (m.type === 'notice') return notice(m.key);
   if (m.type === 'open') return openTab(m);
@@ -304,6 +314,7 @@ function receive({data: m}) {
       tab.report = m.report;
       break;
     case 'closed': {
+      finishTabDrag();
       closePicker();
       const neighbor = layout.remove(m.id);
       const ids = [...tabs.keys()];
@@ -332,6 +343,12 @@ $('#fullscreen').onclick = () => toggleScreen(active);
 $('#screenGroup').onclick = () => toggleScreen(active, screenMode === 'single');
 $('#restore').onclick = () => { setScreen(''); activate(active); };
 $('#home').onclick = () => activate(null);
+$('#tabs').addEventListener('wheel', e => {
+  const strip = e.currentTarget;
+  if (e.ctrlKey || e.deltaX || tabDrag || strip.scrollWidth <= strip.clientWidth) return;
+  e.preventDefault();
+  strip.scrollLeft += e.deltaY * (e.deltaMode === 1 ? 16 : 1);
+}, {passive: false});
 $('#filter').oninput = drawList;
 $('#filter').onkeydown = e => { if (e.key === 'Enter') $('#list button')?.click(); };
 $('#copy').onclick = () => { copy(); tabs.get(active)?.term.focus(); };
@@ -358,6 +375,19 @@ document.addEventListener('focusin', e => {
   if (!$('#picker').hidden && !e.target.closest('#picker,#splitX,#splitY')) closePicker();
 });
 document.addEventListener('keydown', e => {
+  if ($('#settings').open) return;
+  if (e.key === 'Escape' && tabDrag) {
+    e.preventDefault();
+    e.stopPropagation();
+    finishTabDrag();
+    return;
+  }
+  if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && e.code === 'Comma') {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.repeat) openSettings();
+    return;
+  }
   if (!$('#picker').hidden) {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -400,6 +430,8 @@ document.addEventListener('keydown', e => {
   }
 }, true);
 window.addEventListener('blur', finishDrag);
+window.addEventListener('blur', () => finishTabDrag());
+initSettings();
 new ResizeObserver(revealTab).observe($('#tabs'));
 new ResizeObserver(scheduleLayout).observe($('#panes'));
 web.addEventListener('message', receive);

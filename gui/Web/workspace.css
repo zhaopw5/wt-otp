@@ -6,6 +6,13 @@
   --muted: #576975;
   --border: #dae3e6;
   --ink: #122331;
+  --surface: #fff;
+  --hover: #e2ebee;
+  --active: #f2faf7;
+  --on-accent: #fff;
+  --accent: #93f6d8;
+  --terminal-bg: #0f1923;
+  --terminal-fg: #deebf2;
 }
 * { box-sizing: border-box }
 [hidden], .symbols { display: none !important }
@@ -19,7 +26,7 @@ button {
   cursor: pointer; padding: 8px 12px; border-radius: 7px; font-weight: 500; transition: background .14s;
 }
 button:focus-visible, input:focus-visible { outline: 2px solid #41b6a4; outline-offset: -2px }
-button:hover { background: #e2ebee }
+button:hover { background: var(--hover) }
 button:active { opacity: .8 }
 button:disabled { opacity: .45; cursor: default }
 button:disabled:hover { background: transparent }
@@ -63,8 +70,10 @@ footer > button { width: 100% }
 .tools button:last-child { gap: 6px; padding-left: 6px }
 main, #work { min-width: 0; display: flex; flex-direction: column; position: relative; min-height: 0 }
 nav, #tabs, .tab { display: flex; align-items: stretch; min-width: 0 }
-nav { padding: 0 6px; height: 34px; flex: none; background: #fff; border-bottom: 1px solid var(--border); gap: 2px; color: var(--muted); font-size: 13px }
-#tabs { overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; scrollbar-color: #c4ced2 transparent }
+nav { padding: 0 6px; height: 34px; flex: none; background: var(--surface); border-bottom: 1px solid var(--border); gap: 2px; color: var(--muted); font-size: 13px }
+#tabs { position: relative; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; scrollbar-color: #c4ced2 transparent }
+#settingsButton { margin-left: auto; padding-inline: 9px }
+#settingsButton svg { width: 17px; height: 17px }
 nav button { border-radius: 0; padding: 0 10px; gap: 6px }
 nav svg { width: 16px; height: 16px }
 .merged nav { padding-right: 0 }
@@ -76,13 +85,18 @@ nav svg { width: 16px; height: 16px }
 #windowButtons button:hover { background: #e7edef }
 #windowButtons button:last-child:hover { background: #c42b1c; color: white }
 #windowButtons:not(.maximized) .restoreIcon, #windowButtons.maximized .maximizeIcon { display: none }
-.tab { flex: none; align-items: center; padding-right: 4px; max-width: 100% }
-.tab button:first-child { flex-shrink: 1; min-width: 0 }
+.tab { position: relative; flex: none; align-items: center; padding-right: 4px; max-width: 100%; user-select: none }
+.tab button:first-child { flex-shrink: 1; min-width: 0; touch-action: none }
+.tab[data-dragging] { z-index: 1; opacity: .78; background: var(--surface); box-shadow: 0 1px 8px #0003 }
+.tab[data-dragging] button { cursor: grabbing }
+.tab[data-drop]::before { content: ''; position: absolute; top: 3px; bottom: 3px; width: 3px; border-radius: 2px; background: var(--teal); z-index: 2 }
+.tab[data-drop=before]::before { left: 0 }
+.tab[data-drop=after]::before { right: 0 }
 .tab button { padding: 0 5px 0 10px; height: 100%; max-width: 185px }
 .tab button:last-child { padding: 0; width: 24px; height: min(24px, 100%); border-radius: 4px }
 .tab button:last-child svg { width: 14px; height: 14px }
 .tab:hover, nav button:hover { background: #f4f7f8 }
-.tab.selected, #home.selected { box-shadow: inset 0 -2px var(--teal); color: var(--teal); background: #f2faf7 }
+.tab.selected, #home.selected { box-shadow: inset 0 -2px var(--teal); color: var(--teal); background: var(--active) }
 .tab.selected button:first-child { background: transparent }
 .tab button:last-child:hover { background: #dae7e6 }
 #desk { flex: 1; overflow: auto }
@@ -94,24 +108,24 @@ nav svg { width: 16px; height: 16px }
 #subtitle { color: var(--muted); overflow-wrap: anywhere; line-height: 1.7 }
 #actions { display: flex; align-items: center; gap: 9px; margin-top: 23px; flex-wrap: wrap }
 #actions button { min-height: 42px; padding: 9px 17px }
-#primary, #retry { color: white; background: var(--teal); font-weight: 600 }
-#primary:hover, #retry:hover { background: #0b5e54 }
+#primary, #retry { color: var(--on-accent); background: var(--teal); font-weight: 600 }
+#primary:hover, #retry:hover { filter: brightness(.92) }
 #secondary { color: #335764 }
 section { margin-top: clamp(30px, 7vh, 65px) }
 .section-title { justify-content: space-between }
 .danger { padding: 8px; color: #657785 }
 .danger:hover { background: #ffebe5; color: #a43625 }
-.sheet { margin-top: 9px; background: white; border: 1px solid var(--border); border-radius: 13px; box-shadow: 0 2px 5px #173b4c04; padding: 0 22px }
+.sheet { margin-top: 9px; background: var(--surface); border: 1px solid var(--border); border-radius: 13px; box-shadow: 0 2px 5px #173b4c04; padding: 0 22px }
 .row { display: flex; align-items: center; min-height: 85px; gap: 15px; padding: 16px 0 }
-.row + .row { border-top: 1px solid #e3eaed }
+.row + .row { border-top: 1px solid var(--border) }
 .row > svg { width: 21px; height: 21px; color: var(--teal) }
 .row div { flex: 1; min-width: 0; overflow-wrap: anywhere }
 .row b { font-weight: 600 }
 .row small { display: block; color: var(--muted); margin-top: 4px; font-size: 13px }
-.row button { color: var(--teal); font-size: 13px; border: 1px solid #d7e1e3 }
+.row button { color: var(--teal); font-size: 13px; border: 1px solid var(--border) }
 .note { color: var(--muted); font-size: 12px; margin-top: 20px; display: flex; gap: 7px; align-items: center }
 .note svg { width: 15px; height: 15px }
-#work { container-type: inline-size; background: #0f1923; flex: 1; color: #d4e1e9 }
+#work { container-type: inline-size; background: var(--terminal-bg); flex: 1; color: #d4e1e9 }
 .bar, .exit { display: flex; align-items: center; background: #192938; font-size: 13px }
 .bar { flex: none; height: 28px; padding-inline: 12px 6px; gap: 4px }
 .bar button { height: 24px; font-size: 12px; padding: 0 8px; border-radius: 4px; gap: 5px; white-space: nowrap }
@@ -125,7 +139,7 @@ section { margin-top: clamp(30px, 7vh, 65px) }
 .dot.failed { background: #ec8b71 }
 #panes { position: relative; flex: 1; min-height: 0; overflow: hidden }
 /* The host element of each terminal stays mounted as its rectangle changes. */
-.pane { position: absolute; inset: 0 auto auto 0; width: 100%; height: 100%; overflow: hidden; display: flex; flex-direction: column; background: #0f1923 }
+.pane { position: absolute; inset: 0 auto auto 0; width: 100%; height: 100%; overflow: hidden; display: flex; flex-direction: column; background: var(--terminal-bg) }
 .surface { flex: 1; min-height: 0; margin: 6px 5px 4px 12px; overflow: hidden }
 .paneHead { background: #182735; display: flex; height: 24px; align-items: center; color: #acc1cf; padding-right: 4px; flex: none; user-select: none }
 .paneHead button { padding: 0 7px; height: 24px; border-radius: 4px }
@@ -139,7 +153,7 @@ section { margin-top: clamp(30px, 7vh, 65px) }
 .pane.focused .paneHead button:hover { background: #255450 }
 .tab.sibling { background: #f0f6f6; box-shadow: inset 0 -3px #9bc9c4 }
 .rule { height: 16px; width: 1px; background: #405362; margin: 0 4px }
-.divider { position: absolute; background: #0f1923; z-index: 4; touch-action: none; user-select: none; display: grid; place-items: center }
+.divider { position: absolute; background: var(--terminal-bg); z-index: 4; touch-action: none; user-select: none; display: grid; place-items: center }
 .divider.x { cursor: col-resize }
 .divider.y { cursor: row-resize }
 .divider::before, .divider::after { grid-area: 1/1; content: ''; border-radius: 4px; pointer-events: none }

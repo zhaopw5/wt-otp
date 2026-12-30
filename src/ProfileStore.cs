@@ -444,6 +444,14 @@ public static class ProfileStore
 public sealed class AppConfig
 {
     public string Lang { get; set; } = I18n.FallbackLang;
+    public string Theme { get; set; } = "default";
+    public int FontSize { get; set; } = 15;
+    public string CursorStyle { get; set; } = "bar";
+    public bool CursorBlink { get; set; } = true;
+
+    internal bool KnownTheme => Theme is "default" or "dark-plus" or "light-plus" or "one-dark" or "dracula" or "solarized-dark";
+    internal bool KnownCursor => CursorStyle is "bar" or "block" or "underline";
+    internal bool ValidSize => FontSize is >= 10 and <= 32;
 }
 
 public static class ConfigStore
@@ -455,19 +463,30 @@ public static class ConfigStore
             if (File.Exists(ProfileStore.ConfigPath))
             {
                 var cfg = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(ProfileStore.ConfigPath, Encoding.UTF8));
-                if (cfg is not null && !string.IsNullOrWhiteSpace(cfg.Lang)) return cfg;
+                if (cfg is not null)
+                {
+                    var defaults = new AppConfig();
+                    if (!I18n.SupportedLangs.Contains(cfg.Lang)) cfg.Lang = defaults.Lang;
+                    if (!cfg.KnownTheme) cfg.Theme = defaults.Theme;
+                    if (!cfg.ValidSize) cfg.FontSize = defaults.FontSize;
+                    if (!cfg.KnownCursor) cfg.CursorStyle = defaults.CursorStyle;
+                    return cfg;
+                }
             }
         }
         catch
         {
-            // 配置坏了不该让整个工具起不来，回退默认。
+            // Missing or damaged preferences must never prevent startup.
         }
         return new AppConfig();
     }
 
     public static void Save(AppConfig cfg)
     {
+        if (!I18n.SupportedLangs.Contains(cfg.Lang) || !cfg.KnownTheme || !cfg.ValidSize || !cfg.KnownCursor)
+            throw new ArgumentException("Unsupported workspace preference.");
         Directory.CreateDirectory(ProfileStore.HomeDir);
-        File.WriteAllText(ProfileStore.ConfigPath, JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+        ProfileStore.ReplaceFile(ProfileStore.ConfigPath,
+            JsonSerializer.SerializeToUtf8Bytes(cfg, new JsonSerializerOptions { WriteIndented = true }));
     }
 }

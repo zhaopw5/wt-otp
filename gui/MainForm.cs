@@ -12,12 +12,14 @@ internal sealed partial class MainForm : Form
     private readonly System.Windows.Forms.Timer _loading = new() { Interval = 30000 };
     private readonly bool _openNew;
     private readonly string? _connect, _edit;
+    private AppConfig _config;
     private bool _ready, _quitting, _copyingReport;
     private Rectangle _windowBounds;
     private FormWindowState _windowState;
 
-    public MainForm(bool openNew, string? connectName, string? editName)
+    public MainForm(bool openNew, string? connectName, string? editName, AppConfig config)
     {
+        _config = config;
         _openNew = openNew;
         _connect = connectName;
         _edit = editName;
@@ -166,6 +168,37 @@ internal sealed partial class MainForm : Form
         Send(new { type = "profiles", profiles, select, unreadable = names.Length - profiles.Count,
             merged = _merged, maximized = WindowState == FormWindowState.Maximized,
             version = typeof(MainForm).Assembly.GetName().Version?.ToString(),
+            settings = ViewSettings(), language = I18n.Lang, labels = I18n.WorkspaceLabels() });
+    }
+
+    private object ViewSettings() => new {
+        theme = _config.Theme, fontSize = _config.FontSize,
+        cursorStyle = _config.CursorStyle, cursorBlink = _config.CursorBlink
+    };
+
+    private void SaveSettings(JsonElement root)
+    {
+        try
+        {
+            var next = new AppConfig {
+                Lang = root.GetProperty("language").GetString() ?? "",
+                Theme = root.GetProperty("theme").GetString() ?? "",
+                FontSize = root.GetProperty("fontSize").GetInt32(),
+                CursorStyle = root.GetProperty("cursorStyle").GetString() ?? "",
+                CursorBlink = root.GetProperty("cursorBlink").GetBoolean()
+            };
+            ConfigStore.Save(next);
+            _config = next;
+        }
+        catch (Exception ex)
+        {
+            SupportReport.Note("settings", "failed", error: ex);
+            Send(new { type = "settingsFailed" });
+            return;
+        }
+        SupportReport.Note("settings", "saved");
+        if (_config.Lang != I18n.Lang) I18n.Load(_config.Lang);
+        Send(new { type = "settingsSaved", settings = ViewSettings(),
             language = I18n.Lang, labels = I18n.WorkspaceLabels() });
     }
 
@@ -217,12 +250,7 @@ internal sealed partial class MainForm : Form
                 case "import": Import(); return;
                 case "diagnostics": CopyDiagnostics(id); return;
                 case "refresh": RefreshProfiles(); Notify("refreshed"); return;
-                case "language":
-                    string lang = I18n.Lang == "zh" ? "en" : "zh";
-                    ConfigStore.Save(new AppConfig { Lang = lang });
-                    I18n.Load(lang);
-                    RefreshProfiles();
-                    return;
+                case "saveSettings": SaveSettings(root); return;
                 case "logs": case "folder":
                     string dir = type == "logs" ? Log.Dir : AppContext.BaseDirectory;
                     Directory.CreateDirectory(dir);

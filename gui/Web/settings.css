@@ -1,0 +1,137 @@
+/* Default keeps the original light desk and dark terminal. Each additional
+   preset derives window surfaces from its own terminal colors. */
+:root:where([data-theme]:not([data-theme=default])) {
+  color-scheme: dark;
+  --teal: var(--accent);
+  --on-accent: var(--terminal-bg);
+  --ink: color-mix(in srgb, var(--terminal-bg) 82%, black);
+  --surface: color-mix(in srgb, var(--terminal-bg) 94%, var(--terminal-fg));
+  --muted: color-mix(in srgb, var(--terminal-fg) 82%, var(--terminal-bg));
+  --border: color-mix(in srgb, var(--terminal-bg) 78%, var(--terminal-fg));
+  --hover: color-mix(in srgb, var(--surface) 90%, var(--terminal-fg));
+  --active: color-mix(in srgb, var(--terminal-bg) 83%, var(--accent));
+  color: var(--terminal-fg);
+  background: var(--terminal-bg);
+}
+:root[data-theme=light-plus] {
+  color-scheme: light;
+  --ink: #f1f3f6;
+  --surface: #fafafa;
+  --muted: #505b67;
+}
+:root[data-theme=solarized-dark] { --teal: #5cc4ba }
+[data-theme]:not([data-theme=default]) {
+  & aside, & .brand, & .search input, & #windowButtons, & .danger, & #secondary, & #work {
+    color: var(--terminal-fg);
+  }
+  & #version, & .search, & .search input::placeholder, & .section, & #list p,
+  & .paneHead, & .pickerTitle, & .pending { color: var(--muted) }
+  & .brand span, & .create, & .create:hover { color: var(--on-accent); background: var(--teal) }
+  & .brand span, & .create { transition: none }
+  & .create:hover { filter: brightness(.94) }
+  & footer, & #picker, & .row button { border-color: var(--border) }
+  & .search, & .bar, & .exit, & .paneHead, & #picker, & #screenTools,
+  & .pending.retrying, & .pending.retrying button { background: var(--surface); color: var(--terminal-fg) }
+  & .search { background: var(--hover) }
+  & .search:focus-within, & :focus-visible { outline-color: var(--teal) }
+  & #picker, & .search input { color-scheme: inherit }
+  & aside button:not(.create):hover, & nav button:hover, & #windowButtons button:not(:last-child):hover,
+  & .tab:not(.selected):hover, & .tab button:last-child:hover, & .paneHead button:hover,
+  & #screenTools button:hover, & #picker button:hover, & .bar button:is(:hover,[aria-expanded=true]),
+  & #disconnect:hover, & #diagnostics, & .pending.retrying button:hover {
+    background: var(--hover); color: var(--terminal-fg);
+  }
+  & #list button.selected, & .pane.focused .paneHead {
+    box-shadow: inset 3px 0 var(--teal); background: var(--active); color: var(--teal);
+  }
+  & .tab.sibling { background: var(--surface); box-shadow: inset 0 -2px var(--border) }
+  & #picker svg, & #screenName, & .pending svg { color: var(--teal) }
+  & .rule, & .divider::before { background: var(--border) }
+  & .divider::after { background: var(--muted) }
+  & .divider:is(:hover,:focus-visible,.dragging)::before { background: var(--teal); box-shadow: 0 0 0 1px var(--teal) }
+  & #warning, & #settingsError { color: #ffa28c }
+  & #notice { background: var(--teal); color: var(--on-accent) }
+  & .art g { stroke: var(--teal) }
+  & .art pattern circle { fill: var(--border) }
+  & .art g circle, & .art g rect { fill: var(--active) }
+  & .art g rect:nth-of-type(2) { fill: var(--surface) }
+  & .art g rect:last-of-type { fill: color-mix(in srgb, var(--surface) 70%, var(--accent)) }
+}
+[data-theme=light-plus] :is(#desk,#settings) :is(#warning,#settingsError) { color: #9d321e }
+
+#settings {
+  color: inherit; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; width: min(580px, 94vw); max-height: calc(100vh - 28px);
+  padding: 0; box-shadow: 0 24px 84px #0004; overflow: hidden;
+}
+#settings[open] { display: flex; flex-direction: column }
+#settings::backdrop { background: rgb(5 13 24 / 42%) }
+#settings header, .settingsActions {
+  display: flex; align-items: center; gap: 10px; padding: 12px 22px; flex: none;
+}
+#settings header { border-bottom: 1px solid var(--border); color: var(--teal) }
+#settings header svg { stroke-width: 1.9 }
+#settingsTitle { line-height: 32px; font-size: 17px }
+#dismissSettings { margin-left: auto; padding: 7px; color: var(--muted) }
+.preferences { padding: 16px 22px; overflow: auto; scrollbar-width: thin }
+#settings fieldset { margin: 0; border: 0; padding: 0 }
+#settings legend { font-weight: 600; padding: 0; margin-bottom: 8px }
+#themes { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 9px }
+#themes label {
+  border: 1px solid var(--border); background: transparent; cursor: pointer; padding: 8px 11px;
+  display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 6px 8px;
+  border-radius: 8px; font-size: 13px; font-weight: 500;
+}
+#themes label:hover { background: var(--hover) }
+#themes label:has(:checked) { background: var(--active); box-shadow: inset 0 0 0 1px var(--teal); border-color: var(--teal) }
+#settings input { margin: 0; accent-color: var(--teal) }
+.swatch {
+  grid-column: span 2; display: flex; height: 20px; border-radius: 4px; align-items: center;
+  gap: 5px; padding-inline: 8px; box-shadow: inset 0 0 0 1px #8884;
+}
+.swatch span { width: 13%; height: 6px; border-radius: 2px }
+.swatch span:nth-child(2) { width: 23% }
+.swatch span:nth-child(4) { width: 17% }
+#sample {
+  margin: 15px 0; padding-inline: 16px; border: 1px solid var(--border); border-radius: 8px;
+  line-height: 58px; font-family: "Cascadia Mono", Consolas, monospace; white-space: pre;
+  color: var(--terminal-fg); background: var(--terminal-bg); overflow: auto; scrollbar-width: thin;
+}
+#sample span { color: var(--prompt) }
+#sample b { color: var(--path); font-weight: 500 }
+#sample i { display: inline-block; width: 2px; height: 1.1em; background: var(--accent); vertical-align: -.2em }
+#sample[data-cursor=block] i { width: 1ch }
+#sample[data-cursor=underline] i { width: 1ch; height: 2px }
+@media (prefers-reduced-motion: no-preference) {
+  #sample.blink i { animation: blink 1.2s step-end infinite }
+}
+@keyframes blink { 50% { opacity: 0 } }
+.typeControls { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 16px }
+.typeControls label { display: grid; gap: 6px; font-size: 13px }
+.typeControls .check, .locale { display: flex; align-items: center; gap: 8px; min-height: 35px }
+.typeControls .check { cursor: pointer }
+.check input { width: 16px; height: 16px }
+.locale { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); justify-content: space-between }
+#settings select, #fontSize {
+  color: inherit; background: var(--surface); font: inherit; padding: 6px 10px;
+  border-radius: 6px; border: 1px solid var(--border); min-width: 0; height: 35px;
+}
+#settings select:focus-visible, #fontSize:focus-visible { outline: 2px solid var(--teal); outline-offset: -2px }
+#interfaceLanguage { width: 150px }
+#settingsError { margin-top: 8px; color: #9d321e; font-size: 13px }
+.settingsActions { border-top: 1px solid var(--border) }
+.settingsActions button { padding: 7px 16px }
+#defaults { margin-right: auto; padding-inline: 6px; color: var(--muted) }
+#saveSettings { background: var(--teal); color: var(--on-accent); min-width: 84px }
+#saveSettings:hover { filter: brightness(.93) }
+@media (max-height: 545px) {
+  #settings header, .settingsActions { padding-block: 7px }
+  .preferences { padding-block: 10px }
+  #sample { margin-block: 9px; line-height: 44px }
+  .locale { margin-top: 9px; padding-top: 8px }
+}
+@media (max-width: 550px) {
+  #themes { grid-template-columns: repeat(2, minmax(0,1fr)) }
+  .typeControls { grid-template-columns: 1fr 1fr }
+  .settingsActions { padding-inline: 12px; gap: 2px }
+}

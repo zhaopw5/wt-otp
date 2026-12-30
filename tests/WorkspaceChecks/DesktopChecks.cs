@@ -5,6 +5,7 @@ internal static class DesktopChecks
 {
     public static void Run(string home, Action<bool, string> check)
     {
+        CheckSettings(check);
         var plain = new Profile { Name = "private-profile", Command = "ssh example.invalid" };
         check(!plain.HasAuthenticator && plain.BuildDefaultCommand() == "ssh example.invalid", "plain connection");
         try { _ = plain.Key; throw new Exception("Missing key returned"); }
@@ -65,5 +66,38 @@ internal static class DesktopChecks
             check(!SupportReport.Build().Contains("EmptyCopy"), "logging opt-out");
         }
         finally { Environment.SetEnvironmentVariable("WTOP_DIAG", previous); }
+    }
+
+    private static void CheckSettings(Action<bool, string> check)
+    {
+        Directory.CreateDirectory(ProfileStore.HomeDir);
+        string path = ProfileStore.ConfigPath;
+        File.WriteAllText(path, """{"Lang":"en"}""");
+        check(ConfigStore.Load() is { Lang: "en", Theme: "default", FontSize: 15, CursorStyle: "bar", CursorBlink: true },
+            "legacy language-only settings");
+        File.WriteAllText(path, """{"Lang":"en","Theme":"other","FontSize":0,"CursorStyle":"unknown","CursorBlink":false}""");
+        check(ConfigStore.Load() is { Lang: "en", Theme: "default", FontSize: 15, CursorStyle: "bar", CursorBlink: false },
+            "unsupported options leave valid fields intact");
+        File.WriteAllText(path, "{");
+        check(ConfigStore.Load() is { Theme: "default", FontSize: 15 }, "damaged settings do not block startup");
+        foreach (string id in new[] { "default", "dark-plus", "light-plus", "one-dark", "dracula", "solarized-dark" })
+        {
+            ConfigStore.Save(new AppConfig { Theme = id, FontSize = 18, CursorStyle = "underline", CursorBlink = false });
+            var config = ConfigStore.Load();
+            config.Lang = "en";
+            ConfigStore.Save(config);
+            var reloaded = ConfigStore.Load();
+            check(reloaded.Theme == id && reloaded is { Lang: "en", FontSize: 18, CursorStyle: "underline", CursorBlink: false },
+                "language change keeps " + id);
+        }
+        string before = File.ReadAllText(path);
+        foreach (var invalid in new AppConfig[] {
+            new() { Lang = "unknown" }, new() { Theme = "file:///example" }, new() { FontSize = 9 },
+            new() { FontSize = 33 }, new() { CursorStyle = "invalid" }
+        })
+        {
+            try { ConfigStore.Save(invalid); throw new Exception("Invalid setting saved"); }
+            catch (ArgumentException) { check(File.ReadAllText(path) == before, "rejected settings leave file intact"); }
+        }
     }
 }

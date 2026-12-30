@@ -7,15 +7,19 @@
   <title>wt-otp</title>
   <link rel="stylesheet" href="vendor/xterm.css">
   <link rel="stylesheet" href="workspace.css">
+  <link rel="stylesheet" href="settings.css">
   <script defer src="vendor/xterm.js"></script>
   <script defer src="vendor/addon-fit.js"></script>
   <script defer src="layout.js"></script>
   <script defer src="panes.js"></script>
+  <script defer src="settings.js"></script>
+  <script defer src="tab-order.js"></script>
   <script defer src="workspace.js"></script>
 </head>
 <body>
 <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
   <symbol id="i-prompt" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9-1h7"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.3"/><path d="M10 2h4l.6 2.6 2 .9L19 4.3l2.7 3-1.4 2.3.7 2.1 2 1.3-1.2 3.8-2.7.1-1.4 1.6.1 2.4-3.8 1.2-1.7-2h-2l-1.9 1.6L5 19.6l.4-2.7-1.1-1.7-2.5-.6L1.5 11 4 9.7l.8-2-1-2.2 3.3-2.3L9.3 5Z"/></symbol>
   <symbol id="i-add" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
   <symbol id="i-find" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.6"/><path d="m16 16 5 5"/></symbol>
   <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="3.5" width="18" height="7" rx="2"/><rect x="3" y="13.5" width="18" height="7" rx="2"/><path d="M7 7h.2M7 17h.2"/></symbol>
@@ -52,7 +56,7 @@
       <button data-action="logs" data-title="logs"><svg><use href="#i-logs"/></svg></button>
     </div>
     <div class="tools"><button data-action="folder"><svg><use href="#i-folder"/></svg><span data-label="folder"></span></button>
-    <button data-action="language"><svg><use href="#i-lang"/></svg><span data-label="language"></span></button></div>
+    <button id="quickLanguage"><svg><use href="#i-lang"/></svg><span data-label="language"></span></button></div>
   </footer>
 </aside>
 <main>
@@ -61,6 +65,7 @@
     <button id="home"><svg><use href="#i-server"/></svg><span data-label="home"></span></button>
     <div id="tabs"></div>
     <div id="dragRegion" aria-hidden="true"></div>
+    <button id="settingsButton" data-title="settingsHint" aria-haspopup="dialog" aria-controls="settings"><svg><use href="#i-gear"/></svg></button>
     <div id="windowButtons" hidden>
       <button data-window="minimize" data-title="minimize"><svg viewBox="0 0 16 16"><path d="M2 8h12"/></svg></button>
       <button data-window="maximize" data-title="maximize"><svg viewBox="0 0 16 16">
@@ -143,4 +148,33 @@
   </div>
   <div id="notice" role="status" hidden></div>
 </main>
+<dialog id="settings" aria-labelledby="settingsTitle">
+  <header><svg><use href="#i-gear"/></svg><h2 id="settingsTitle" data-label="settingsTitle"></h2>
+    <button id="dismissSettings" data-title="cancelSettings"><svg><use href="#i-close"/></svg></button>
+  </header>
+  <div class="preferences">
+    <fieldset><legend data-label="theme"></legend><div id="themes"></div></fieldset>
+    <div id="sample" aria-hidden="true"><span>demo</span><b> ~/work </b><span>$ </span>pwd<i></i></div>
+    <div class="typeControls">
+      <label><span data-label="fontSize"></span><input id="fontSize" type="number" min="10" max="32" required></label>
+      <label><span data-label="cursorStyle"></span>
+        <select id="cursorStyle">
+          <option value="bar" data-label="cursorBar"></option>
+          <option value="block" data-label="cursorBlock"></option>
+          <option value="underline" data-label="cursorUnderline"></option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" id="cursorBlink"><span data-label="cursorBlink"></span></label>
+    </div>
+    <label class="locale"><span data-label="interfaceLanguage"></span>
+      <select id="interfaceLanguage"><option value="zh" data-label="chinese"></option><option value="en">English</option></select>
+    </label>
+    <p id="settingsError" role="alert" data-label="settingsError" hidden></p>
+  </div>
+  <div class="settingsActions">
+    <button id="defaults" data-label="resetAppearance"></button>
+    <button id="cancelSettings" data-label="cancelSettings"></button>
+    <button id="saveSettings" data-label="saveSettings"></button>
+  </div>
+</dialog>
 </body></html>

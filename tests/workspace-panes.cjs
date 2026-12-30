@@ -37,11 +37,20 @@ async function check(browser) {
     name, account: 'demo', hasAuthenticator: name !== 'beta',
     period: name === 'beta' ? 0 : 30, canConnect: name !== 'codes'
   }));
-  async function load(language, extra = {}) {
+  function translations(language) {
     const bundle = JSON.parse(fs.readFileSync(path.join(root, 'locale', language + '.json')));
     const labels = Object.fromEntries(Object.entries(bundle).filter(([k]) => k.startsWith('ui.'))
       .map(([k, v]) => [k.slice(3), v]));
-    await send({type: 'profiles', profiles, language, labels, version: '2026.12.30.2', merged: true, ...extra});
+    return {language, labels};
+  }
+  async function load(language, extra = {}) {
+    await send({type: 'profiles', profiles, ...translations(language), version: '2026.12.30.2', merged: true, ...extra});
+  }
+  async function save() {
+    const {language, type, ...settings} = (await messages('saveSettings')).at(-1);
+    await send({type: 'settingsSaved', ...translations(language), settings});
+    await flush();
+    return settings;
   }
   const write = (id, value) => send({type: 'data', id, data: Buffer.from(value).toString('base64')});
   async function open(id, name, placement = {}) {
@@ -137,6 +146,96 @@ async function check(browser) {
   }
   await send({type: 'paste', id: 'a', data: 'late-paste'});
   assert.equal((await messages('input')).length, 3);
+  const order = () => page.evaluate(() => [...tabs.keys()]);
+  const headers = () => page.locator('#tabs .tab').evaluateAll(els => els.map(el => el.dataset.id));
+  const handle = id => '#tabs [data-id="' + id + '"] button:first-child';
+  await page.evaluate(() => window.originalTerms = [...tabs.values()].map(t => t.term));
+  for (const expected of [['b', 'a', 'c'], ['a', 'b', 'c']]) {
+    const from = await page.locator(handle('a')).boundingBox();
+    const to = await page.locator(handle('b')).boundingBox();
+    await drag(handle('a'), to.x + to.width / 2 - (from.x + from.width / 2), 0);
+    assert.deepEqual(await headers(), expected);
+    assert.equal(await page.evaluate(() => active), 'c');
+  }
+  await drag(handle('a'), 270, 0);
+  assert.deepEqual(await order(), ['b', 'c', 'a']);
+  assert.deepEqual(await headers(), await order());
+  assert.equal(await page.evaluate(() => active), 'c');
+  await page.keyboard.press('Control+Tab');
+  assert.equal(await page.evaluate(() => active), 'a');
+  await drag(handle('a'), -270, 0);
+  assert.deepEqual(await order(), ['a', 'b', 'c']);
+  assert.equal(await page.evaluate(() => active), 'a');
+  await click(handle('c'));
+  const cancelTarget = await page.locator(handle('c')).boundingBox();
+  await page.mouse.down();
+  await page.mouse.move(cancelTarget.x - 180, cancelTarget.y + 12, {steps: 8});
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  assert.deepEqual(await headers(), ['a', 'b', 'c']);
+  assert.deepEqual(await Promise.all(['a','b','c'].map(rect)), saved);
+  assert.equal((await messages('close')).length, 0);
+
+  await click('#settingsButton');
+  const themeIds = ['default', 'dark-plus', 'light-plus', 'one-dark', 'dracula', 'solarized-dark'];
+  const themeInput = id => '#themes input[value="' + id + '"]';
+  const openDialog = () => page.locator('#settings').isVisible();
+  assert(await openDialog());
+  await shot('settings-default');
+  const oldResize = (await messages('resize')).length;
+  for (const id of themeIds) {
+    await click(themeInput(id));
+    await flush();
+    assert(await page.evaluate(id => document.documentElement.dataset.theme === id &&
+      [...tabs.values()].every(t => t.term.options.theme.background === palettes[id].theme.background), id));
+  }
+  await page.locator('#fontSize').fill('32');
+  await page.keyboard.press('Control+Tab');
+  assert.equal(await page.evaluate(() => active), 'c');
+  await page.keyboard.press('Escape');
+  assert(!await openDialog());
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'default');
+  assert.equal((await messages('saveSettings')).length, 0);
+  assert.equal((await messages('resize')).length, oldResize);
+  await page.keyboard.press('Control+Comma');
+  assert(await openDialog());
+  await click(themeInput('dracula'));
+  await page.locator('#fontSize').fill('33');
+  await click('#saveSettings');
+  assert.equal((await messages('saveSettings')).length, 0);
+  await page.locator('#fontSize').fill('18');
+  await page.locator('#cursorStyle').selectOption('block');
+  await click('#cursorBlink');
+  await page.locator('#interfaceLanguage').selectOption('en');
+  await shot('settings-dark');
+  await click('#saveSettings');
+  await send({type: 'settingsFailed'});
+  assert(await openDialog() && await page.locator('#settingsError').isVisible());
+  await click('#saveSettings');
+  const settings = await save();
+  assert.deepEqual(settings, {theme: 'dracula', fontSize: 18, cursorStyle: 'block', cursorBlink: false});
+  assert(!await openDialog());
+  assert.equal(await page.locator('html').getAttribute('lang'), 'en');
+  assert(await page.evaluate(() => [...tabs.values()].every((t, i) => t.term === originalTerms[i] &&
+    t.term.options.fontSize === 18 && t.term.options.cursorStyle === 'block' && !t.term.options.cursorBlink &&
+    t.term.buffer.active.getLine(0).translateToString().includes('Welcome'))));
+  assert.deepEqual(await Promise.all(['a','b','c'].map(rect)), saved);
+  assert.equal((await messages('input')).length, 3);
+  assert.equal((await messages('connect')).length, 1);
+  await shot('dracula');
+  await click('#quickLanguage');
+  assert.deepEqual(await save(), settings);
+  await click('#settingsButton');
+  await click('#defaults');
+  await click('#cancelSettings');
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dracula');
+  await click('#home');
+  await shot('dark-desk');
+  await click(handle('c'));
+  await click('#settingsButton');
+  await click('#defaults');
+  await click('#saveSettings');
+  assert.deepEqual(await save(), {theme: 'default', fontSize: 15, cursorStyle: 'bar', cursorBlink: true});
   await page.keyboard.press('F11');
   await flush();
   assert.equal((await rect('c')).width, 1280);
@@ -239,7 +338,10 @@ async function check(browser) {
   assert.equal(await page.locator('.xterm').count(), 0);
   assert.equal((await messages('fullscreen')).at(-1).enabled, false);
   assert.equal(await page.locator('#desk').isVisible(), true);
+  await load('en', {settings: {...settings, theme: 'light-plus'}});
   for (let i = 0; i < 6; i++) await open('long' + i, 'long-profile-name-' + i);
+  assert(await page.evaluate(() => [...tabs.values()].every(t =>
+    t.term.options.fontSize === 18 && t.term.options.theme.background === '#ffffff')));
   await page.setViewportSize({width: 760, height: 480});
   await flush();
   const strip = await page.locator('#tabs').boundingBox();
@@ -251,10 +353,37 @@ async function check(browser) {
   const selected = await page.locator('#tabs .selected').boundingBox();
   assert(selected.x >= strip.x && selected.x + selected.width <= strip.x + strip.width + 1,
     'the selected tab must stay visible after the window shrinks');
+  await click('#settingsButton');
+  await shot('settings-small');
+  assert(await page.evaluate(() => ['#settings', '.preferences', '.settingsActions', '.typeControls'].every(s => {
+    const el = document.querySelector(s);
+    return el.scrollWidth <= el.clientWidth + 1;
+  })), 'settings content fits the narrow window');
+  await click('#dismissSettings');
+  await shot('light-plus');
+  const scrollBefore = await page.locator('#tabs').evaluate(el => el.scrollLeft);
+  await page.mouse.move(strip.x + 15, strip.y + 10);
+  await page.mouse.wheel(0, -110);
+  await page.waitForFunction(old => document.querySelector('#tabs').scrollLeft < old, scrollBefore);
+  await page.locator('#tabs').evaluate(el => el.scrollLeft = el.scrollWidth);
+  await page.mouse.move(selected.x + selected.width / 2, selected.y + 12);
+  await page.mouse.down();
+  await page.mouse.move(strip.x + 2, selected.y + 12, {steps: 6});
+  await page.waitForFunction(() => document.querySelector('#tabs').scrollLeft === 0);
+  await page.mouse.up();
+  assert.deepEqual(await headers(), ['long5', 'long0', 'long1', 'long2', 'long3', 'long4']);
   await click('#tabs .selected button:last-child');
   assert.equal((await messages('close')).at(-1).id, 'long5');
+  await send({type: 'closed', id: 'long5'});
+  assert.equal(await page.evaluate(() => active), 'long0');
+  await open('same', 'long-profile-name-0');
+  await page.setViewportSize({width: 1900, height: 760});
+  await flush();
+  await drag(handle('same'), -1150, 0);
+  assert.deepEqual(await headers(), ['same', 'long0', 'long1', 'long2', 'long3', 'long4']);
+  assert.equal(await page.evaluate(() => active), 'same');
   assert.deepEqual(errors, []);
-  console.log('PASS offline tabs, nested splits, resizing, input isolation, hidden output, full screen, retry, detach and cleanup');
+  console.log('PASS offline tabs, reorder, themes, settings, nested splits, resizing, input isolation, hidden output, full screen, retry, detach and cleanup');
 }
 
 (async () => {

@@ -15,7 +15,7 @@ public static class SupportReport
     private static readonly Regex Id = new(@"\A(?:ui|s)-[a-f0-9]{8}\z");
     private static readonly Regex FileName = new(@"\A(?:ui|s)-[a-f0-9]{8}\.jsonl(?:\.[12])?\z");
     private static readonly HashSet<string> Labels = new("""
-        app startup ready merged native default custom shutdown failure crash view frame
+        app startup ready merged native default custom shutdown failure crash view frame settings
         list refresh found loaded unreadable lookup missing add edit save delete validate
         accepted declined cancelled saved removed invalid name command session authenticator
         link secret empty disabled enabled changed conflict import select selected read decrypt
