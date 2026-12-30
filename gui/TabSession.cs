@@ -12,6 +12,8 @@ internal sealed class TabSession(string name, string directory, Action<object> s
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _credits = new(16, 16);
     private readonly Channel<byte[]> _input = Channel.CreateBounded<byte[]>(128);
+    private byte[]? _pendingResize;
+    private bool _inputClosed;
     private string _reason = "";
     private bool _started, _visible;
     private TerminalHint _hint, _errorHint;
@@ -59,6 +61,7 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             _worker.Dispose();
             _credits.Dispose();
             _stop.Dispose();
+            Diag.ReleaseSessionClock(Id);
             finished(Id);
             string report = $"version={typeof(WorkspaceProtocol).Assembly.GetName().Version} session={Id} exit={exit} mode={_mode} receivedBytes={_received} visibleText={_visible} extraStderr={_unexpectedError} hint={_hint} localCheck={_check} worker={(_reason.Length > 0 ? _reason : "started")}";
             if (exit != 0) Log.Info("gui", report);
@@ -69,8 +72,17 @@ internal sealed class TabSession(string name, string directory, Action<object> s
 
     public void Enqueue(byte[] frame)
     {
-        if (!_stop.IsCancellationRequested && !_input.Writer.TryWrite(frame))
+        if (!_inputClosed && !_stop.IsCancellationRequested && !_input.Writer.TryWrite(frame))
             FailPipe();
+    }
+
+    public void Resize(int cols, int rows)
+    {
+        if (_inputClosed || _stop.IsCancellationRequested) return;
+        // One wake-up per burst, even if the worker is blocked. A full input queue
+        // already wakes the writer, which also checks the size when it drains.
+        if (Interlocked.Exchange(ref _pendingResize, WorkspaceProtocol.Resize(cols, rows)) == null)
+            _input.Writer.TryWrite(Array.Empty<byte>());
     }
 
     public void Acknowledge()
@@ -108,7 +120,14 @@ internal sealed class TabSession(string name, string directory, Action<object> s
         try
         {
             await foreach (var frame in _input.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
-                await stream.WriteAsync(frame, _stop.Token).ConfigureAwait(false);
+            {
+                if (frame.Length != 0) await stream.WriteAsync(frame, _stop.Token).ConfigureAwait(false);
+                if (frame.Length == 0 || !_input.Reader.TryPeek(out _))
+                {
+                    var resize = Interlocked.Exchange(ref _pendingResize, null);
+                    if (resize != null) await stream.WriteAsync(resize, _stop.Token).ConfigureAwait(false);
+                }
+            }
         }
         catch (OperationCanceledException) { }
         catch (IOException) { /* The worker closes its pipe on exit. */ }
@@ -141,6 +160,10 @@ internal sealed class TabSession(string name, string directory, Action<object> s
             {
                 switch (line)
                 {
+                    case WorkspaceProtocol.InputClosed:
+                        _inputClosed = true;
+                        _input.Writer.TryComplete();
+                        break;
                     case WorkspaceProtocol.Automatic: _mode = "automatic"; break;
                     case WorkspaceProtocol.Manual: _mode = "manual"; break;
                     case WorkspaceProtocol.Ready: send(new { type = "running", id = Id, mode = _mode }); break;

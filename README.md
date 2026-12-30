@@ -1,6 +1,6 @@
 # wt-otp · Windows 远程终端
 
-**解压整个便携包，打开 `wt-otp\wtop-gui.exe`。** 每次连接都在这个窗口里新开标签。可同时使用原本的 Windows Terminal 和 PowerShell，不必先关掉它们。桌面版支持安全外壳协议（Secure Shell，SSH），用于连接远程服务器。动态验证码使用基于时间的一次性密码（Time-based One-Time Password，TOTP），根据本机时间和已保存的密钥生成。
+**解压整个便携包，打开 `wt-otp\wtop-gui.exe`。** 每个连接对应一个标签，可单独全屏，也能与其他标签并排或上下显示。可同时使用原本的 Windows Terminal 和 PowerShell。桌面版支持安全外壳协议（Secure Shell，SSH），用于连接远程服务器。动态验证码使用基于时间的一次性密码（Time-based One-Time Password，TOTP），根据本机时间和已保存的密钥生成。
 
 ## 第一次使用
 
@@ -10,11 +10,19 @@
 4. 选中档案，点击「连接服务器」。首次连接请通过可信渠道核对服务器指纹。界面显示「会话运行中」表示客户端进程已经启动。**登录是否成功，以远端返回的提示和命令执行结果为准。** 如果自动填写条件不足，按终端提示手动输入。
 5. 新版入口确认可用后，可自行将快捷方式指向 `wtop-gui.exe`。旧版启动脚本和旧快捷方式不会被便携包接管。请保持程序目录中的文件完整。
 
+## 全屏与分屏
+
+- **单个标签全屏**。选中标签，按 `F11` 或点击「全屏」。也可以双击标签名或窗格标题。再按 `F11` 返回原布局。全屏时把鼠标移到屏幕顶部中央，可以看到退出按钮。`Esc` 仍可交给远程编辑器。
+- **左右或上下分屏**。在当前窗格点击「左右分屏」或「上下分屏」，选择「移入已打开的标签」可沿用连接和滚动记录。选择「新建连接」会另开一个会话。例如已有 `ssh -D 1080 user@host` 的标签时，移入它即可继续使用本机端口 1080，无需再次启动同一条转发命令。
+- **多个窗格**。选中右侧窗格再点「上下分屏」，就能形成左一右二的布局。绿色标题栏标出当前输入位置。标签编号用于区分同名连接。拖动分隔线可调比例，双击可恢复等分，也可用键盘聚焦分隔线后按方向键微调。
+- **整组全屏**。分屏时按 `Shift+F11`，或在单个标签全屏时点击顶部「显示全部分屏」。按 `F11` 退出。点击窗格标题右侧的斜箭头可移出分屏，原连接继续运行。布局只在本次运行期间保留。
+
 ## 日常操作
 
 - 点击左上方「连接管理」选择其他档案，切换时保留现有会话。点击标签栏最左侧的侧栏图标扩大终端区域。`Ctrl+Shift+F` 定位到搜索框，`Ctrl+Tab` 循环切换标签。
 - 选中文字后用 `Ctrl+Shift+C` 复制，`Ctrl+Shift+V` 粘贴。粘贴包含换行或控制字符的内容时需确认。终端中的 `Ctrl+C` 保留给远端程序。
-- 断开运行中的标签或退出整个窗口需要确认。会话自行结束时，最后的输出和退出码会留在标签里。「重新连接」创建新会话，不重放先前的键盘输入。当前只允许手动重试。
+- 断开运行中的标签或退出整个窗口需要确认。会话结束后，最后的输出和退出码留在原标签里。手动点击「重新连接」会在原窗格位置新建连接，旧标签独立保留供查错，之前的输入不会重放。出现失败时，可点击「复制诊断」分享不含终端正文的摘要。
+- 如果空闲时经常断线，可在该档案的「设置」中展开「高级设置」，勾选「空闲保活」，保存后在新连接中生效。默认关闭，沿用已有配置。开启后桌面版使用 `ServerAliveInterval=30` 和 `ServerAliveCountMax=6`，会覆盖配置文件中对应的值。若命令已写入其中任一参数，则以命令为准。按 [OpenSSH 客户端手册](https://man.openbsd.org/ssh_config.5#ServerAliveInterval)，连续 30 s 未收到服务器数据时发送一次加密探测，连续 6 次未收到应答会断开。保活不能恢复已经中断的远程任务，软件仍需手动重连。
 - 「复制验证码」将当期验证码写入系统剪贴板。需要查看验证码时可在编辑页查看预览。密码、密钥和验证器链接由本机对话框处理。只在自己的可信设备上保存它们。
 
 ## 如何检查两个终端互不干扰
@@ -44,7 +52,8 @@ if (Test-Path -LiteralPath $historyFile) {
 ## 实现与数据边界
 
 - `gui/MainForm.cs` 处理档案、连接和关闭确认。`gui/WorkspaceView.cs` 仅向内嵌界面提供编入程序的离线资源。界面使用 xterm.js 6.0.0 和 Fit 插件 0.11.0。远程字节交给终端解析，不拼入网页代码。禁用远程剪贴板和远程超链接控制，详见 [xterm.js 安全说明](https://xtermjs.org/docs/guides/security/)。
-- `gui/TabSession.cs` 为每个标签直接启动同目录下独立的 `wtop.exe`。`src/WorkspaceProtocol.cs` 负责输入与尺寸消息，终端输出和状态通知使用不同管道。通过有界队列和渲染确认限制积压。不调用 `wt.exe`、PowerShell 或隐藏启动脚本，不查找、激活、移动其他窗口。
+- `gui/Web/layout.js` 保存各标签的分屏关系和比例，`gui/Web/panes.js` 调整可见终端的位置和行列数。全屏、分屏和拖动复用现有进程。拖动时最多每 80 ms 重新排版一次，松手时应用最终尺寸。隐藏标签继续处理输出，各标签保留最多 5,000 行回滚记录。
+- `gui/TabSession.cs` 为每个连接直接启动同目录下独立的 `wtop.exe`。`src/WorkspaceProtocol.cs` 负责输入与尺寸消息，终端输出和状态通知使用不同管道。通过有界队列、合并尺寸变化和渲染确认限制积压。桌面工作进程等待输入、尺寸变化或退出通知，空闲的日志线程等待新记录。不调用 `wt.exe`、PowerShell 或隐藏启动脚本，不查找、激活、移动其他窗口。
 - `src/PtyRunner.cs` 通过 [Windows 伪控制台](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session)连接 OpenSSH。保留原仓库配套的 `conpty.dll` 和 `OpenConsole.exe`，后者是伪控制台宿主。每个工作进程加入自己的 [Windows 作业对象](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)，用于回收该次连接的子进程。桌面路径不设置外部控制台的标题、输入模式和代码页。
 - 桌面档案只接受 `ssh`、`ssh.exe` 或可信的 `ssh.exe` 绝对路径。简写使用 Windows 系统目录下的 OpenSSH。旧的任意脚本档案可继续用于验证码，需修改连接命令才能在桌面运行。OpenSSH 自身会读取用户配置，导入前请检查自定义客户端、跳板和外部代理命令。只对满足原有认证策略的交互连接自动填充。详见[配置判定](docs/04-OpenSSH-Configuration.md)和[认证设计](docs/06-Authentication.md)。
 - `data\profiles\*.bin` 沿用 Windows 数据保护接口（Data Protection Application Programming Interface，DPAPI）加密格式，通常仅原电脑上的原账户可解密，详见[微软说明](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)。同一用户下的其他程序仍可能解密，勿外发档案。首次运行保留旧版从 `%LOCALAPPDATA%\wt-otp\profiles` 迁移缺失档案的行为。
@@ -80,4 +89,6 @@ dotnet run --project .\tests\WorkspaceChecks -c Release -- --windows .\dist\chec
 
 在 Linux 上可额外运行一次上面的工作区检查，再执行 `python3 tests/workspace-history.py`。该脚本在隔离目录中打开真实的交互式 PowerShell，验证两种启动顺序下连接前后和连接期间的历史读写。连接端使用模拟进程，Windows 专用的伪控制台、加密和真实服务器登录仍需在 Windows 上验证。
 
-本次改版基于已核对的 `main` 提交 `a1fca6a1d9240ed2f01fb85648a9ff84fa3a44db`。可用 `git status --short` 检查新增文件，`git diff` 查看已跟踪文件的改动。`docs` 和 `review` 中早期设计与审查资料保留作历史参考。
+在有 Node.js 的开发环境中，运行 `node tests/workspace-layout.cjs` 验证分屏比例、嵌套和移除。安装开发测试依赖 `playwright-core` 并将环境变量 `CHROMIUM` 指向 Chromium 浏览器后，运行 `node tests/workspace-panes.cjs` 可以离线检查真实终端界面的鼠标、键盘、后台输出和焦点隔离。此测试模拟桌面宿主消息，Windows 窗口边框、任务栏及真实远程网络仍需真机检查。
+
+分屏版基于已核对的 `main` 提交 `67cecdb8b98ebed5499b5eb70a99accaa985ed60`。用 `git status --short` 检查新增文件，`git diff 67cecdb` 查看与该提交的差异。最初的桌面改版基于 `a1fca6a1d9240ed2f01fb85648a9ff84fa3a44db`。`docs` 和 `review` 中早期设计与审查资料保留作历史参考。

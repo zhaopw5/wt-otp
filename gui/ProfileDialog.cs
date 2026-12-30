@@ -34,6 +34,7 @@ internal sealed class ProfileDialog : Form
     private readonly Label _lblCommand = new();
     private readonly Label _lblPassword = new();
     private readonly CheckBox _advanced = new();
+    private readonly CheckBox _keepAlive = new() { AutoSize = true };
     private readonly Label _lblPatterns = new();
     private readonly Label _lblPwPatterns = new();
     private readonly Label _lblCode = new();
@@ -126,6 +127,10 @@ internal sealed class ProfileDialog : Form
         table.Controls.Add(_advanced, 1, row++);
         int firstAdvancedRow = row;
 
+        AddRow(new Label { Text = I18n.T("gui.dlg.connection") }, _keepAlive);
+        _txtCommand.TextChanged += (_, _) => UpdateKeepAlive();
+        UpdateKeepAlive();
+
         _numDigits.Minimum = 4;
         _numDigits.Maximum = 10;
         _numDigits.Value = 6;
@@ -204,10 +209,22 @@ internal sealed class ProfileDialog : Form
         _codeTimer.Start();
         FormClosed += (_, _) => _codeTimer.Dispose();
 
-        if (existing is not null) LoadExisting(existing);
+        if (existing is not null)
+        {
+            LoadExisting(existing);
+            _keepAlive.Checked = _keepAlive.Enabled && existing.DesktopKeepAlive;
+        }
 
         ApplyTexts();
         Shown += (_, _) => _txtName.Focus();
+    }
+
+    private void UpdateKeepAlive()
+    {
+        var command = SshCommandLine.TryParse(_txtCommand.Text);
+        _keepAlive.Enabled = WorkspaceProtocol.CanSetKeepAlive(command);
+        _keepAlive.Text = I18n.T(!_keepAlive.Enabled && WorkspaceProtocol.IsSsh(command)
+            ? "gui.dlg.keepAliveCommand" : "gui.dlg.keepAlive");
     }
 
     private void ApplyTexts()
@@ -449,6 +466,7 @@ internal sealed class ProfileDialog : Form
             Period = period,
             Algorithm = algorithm,
             Command = _existing?.Command is null && command == _existing?.BuildDefaultCommand() ? null : command,
+            DesktopKeepAlive = _keepAlive.Enabled && _keepAlive.Checked,
             Host = command is null ? null : _existing?.Host,
             User = command is null ? null : _existing?.User,
             Patterns = SplitList(_txtPatterns.Text),

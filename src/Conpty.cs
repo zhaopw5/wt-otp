@@ -55,13 +55,8 @@ internal static class Conpty
         return Native.CreatePseudoConsole(size, hInput, hOutput, 0, out hPC);
     }
 
-    public static void Resize(IntPtr hPC, Native.COORD size)
-    {
-        if (UsingBundled)
-            ConptyResizePseudoConsole(hPC, size);
-        else
-            Native.ResizePseudoConsole(hPC, size);
-    }
+    public static bool Resize(IntPtr hPC, Native.COORD size) =>
+        (UsingBundled ? ConptyResizePseudoConsole(hPC, size) : Native.ResizePseudoConsole(hPC, size)) >= 0;
 
     public static void Close(IntPtr hPC)
     {

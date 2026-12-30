@@ -9,6 +9,8 @@
   <link rel="stylesheet" href="workspace.css">
   <script defer src="vendor/xterm.js"></script>
   <script defer src="vendor/addon-fit.js"></script>
+  <script defer src="layout.js"></script>
+  <script defer src="panes.js"></script>
   <script defer src="workspace.js"></script>
 </head>
 <body>
@@ -31,6 +33,11 @@
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H3V3h12v2"/></symbol>
   <symbol id="i-paste" viewBox="0 0 24 24"><path d="M8 5H5v16h14V5h-3M9 12h6m-6 4h4"/><rect x="8" y="3" width="8" height="4" rx="1"/></symbol>
   <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
+  <symbol id="i-columns" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M12 4v16m4.5-10v4m-2-2h4"/></symbol>
+  <symbol id="i-rows" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18m-9 2.5v4m-2-2h4"/></symbol>
+  <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></symbol>
+  <symbol id="i-restore" viewBox="0 0 24 24"><path d="M9 3v6H3m18 0h-6V3m0 18v-6h6M3 15h6v6"/></symbol>
+  <symbol id="i-detach" viewBox="0 0 24 24"><path d="M10 5H4v15h15v-6M12 12l9-9M14 3h7v7"/></symbol>
 </svg>
 <aside>
   <div class="brand"><span><svg><use href="#i-prompt"/></svg></span>wt-otp</div>
@@ -99,12 +106,20 @@
   </article>
   <div id="work" hidden>
     <div class="bar"><span class="dot"></span><strong id="state"></strong>
+      <button id="splitX" data-title="splitX" aria-controls="picker" aria-expanded="false"><svg><use href="#i-columns"/></svg><span data-label="splitX"></span></button>
+      <button id="splitY" data-title="splitY" aria-controls="picker" aria-expanded="false"><svg><use href="#i-rows"/></svg><span data-label="splitY"></span></button>
+      <button id="fullscreen" data-title="fullHint"><svg><use href="#i-full"/></svg><span data-label="full"></span></button>
+      <span class="rule"></span>
       <button id="copy" data-title="copy"><svg><use href="#i-copy"/></svg><span data-label="copy"></span></button>
       <button id="paste" data-title="paste"><svg><use href="#i-paste"/></svg><span data-label="paste"></span></button>
       <button id="disconnect"><svg><use href="#i-close"/></svg><span></span></button>
     </div>
-    <div id="panes">
-      <div id="pending" role="status" hidden><svg><use href="#i-prompt"/></svg><span></span></div>
+    <div id="picker" role="group" hidden></div>
+    <div id="panes"></div>
+    <div id="screenTools" hidden>
+      <span id="screenName"></span>
+      <button id="screenGroup"><svg><use href="#i-home"/></svg><span></span></button>
+      <button id="restore" data-title="restore"><svg><use href="#i-restore"/></svg><span data-label="restore"></span></button>
     </div>
     <div class="exit" hidden><p id="detail"></p>
     <button id="diagnostics" hidden><svg><use href="#i-copy"/></svg><span data-label="copyDiagnostics"></span></button>

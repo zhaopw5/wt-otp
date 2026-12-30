@@ -41,6 +41,25 @@ if (args.FirstOrDefault() == WorkspaceProtocol.Verb)
         return 255;
     }
     using var input = Console.OpenStandardInput();
+    if (args[2] == "slow")
+    {
+        // Let a burst accumulate before reading. The latest resize and all
+        // keystrokes must arrive, even if the pipe could not keep up.
+        await Task.Delay(200);
+        var keys = new StringBuilder();
+        var size = (Cols: 0, Rows: 0);
+        int count = 0;
+        while (keys.Length < 60 || size != (351, 93))
+        {
+            var entry = WorkspaceProtocol.Read(input);
+            if (entry.Data != null) keys.Append(Encoding.UTF8.GetString(entry.Data));
+            else { count++; size = (entry.Columns, entry.Rows); }
+        }
+        Console.Error.WriteLine(WorkspaceProtocol.InputClosed);
+        if (input.ReadByte() != -1) return 91;
+        Console.Write($"final:{size.Cols}x{size.Rows}:{keys}");
+        return count < 10000 ? 0 : 92;
+    }
     for (;;)
     {
         var frame = WorkspaceProtocol.Read(input);
@@ -90,6 +109,18 @@ try
         Check(!WorkspaceProtocol.IsSsh(SshCommandLine.TryParse(command)), "refuse " + command);
     Check(WorkspaceProtocol.IsSsh(SshCommandLine.TryParse("ssh -p 2222 user@host")), "ssh accepted");
     Check(WorkspaceProtocol.IsSsh(SshCommandLine.TryParse("SSH.EXE alias")), "Windows case folding");
+    var plain = SshCommandLine.TryParse("ssh -D 1080 -p 2222 user@host")!;
+    Check(ReferenceEquals(plain, WorkspaceProtocol.WithKeepAlive(plain, new Profile().DesktopKeepAlive)),
+        "existing profiles do not change");
+    var keep = WorkspaceProtocol.WithKeepAlive(plain, true);
+    Check(keep.Args.SequenceEqual(new[] { "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6" }
+        .Concat(plain.Args)), "optional keepalive preserves target, forwarding and port options");
+    Check(ReferenceEquals(keep, WorkspaceProtocol.WithKeepAlive(keep, true)), "no duplicate keepalive");
+    foreach (string custom in new[] { "-oSERVERALIVEINTERVAL=0", "-o ServerAliveCountMax=9" })
+    {
+        var spec = SshCommandLine.TryParse("ssh " + custom + " alias")!;
+        Check(ReferenceEquals(spec, WorkspaceProtocol.WithKeepAlive(spec, true)), "respect command keepalive");
+    }
     var payload = Encoding.UTF8.GetBytes("\u2603\r\n\u001b[A\0");
     using var frames = new SingleByteReader([..WorkspaceProtocol.Input(payload), ..WorkspaceProtocol.Resize(89, 42)]);
     Check(WorkspaceProtocol.Read(frames).Data!.SequenceEqual(payload), "partial reads and binary data");
@@ -124,6 +155,23 @@ try
         }
         finally { if (!tab.Task.IsCompleted) tab.Session.Stop(); }
     }
+    var slow = new EchoSession("slow", home);
+    try
+    {
+        await slow.Ready.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        string keys = string.Concat(Enumerable.Repeat("abcdef", 10));
+        for (int i = 0; i < 60000; i++)
+        {
+            slow.Session.Resize(20 + i % 250, 10 + i % 80);
+            if (i % 1000 == 0) slow.Write(keys[i / 1000].ToString());
+        }
+        slow.Session.Resize(351, 93);
+        await slow.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(slow.Exit == 0, "rapid resizes coalesced without stopping the worker");
+        Check(await slow.Expect("final:351x93:" + keys), "ordered input, last resize and output after stdin closed");
+    }
+    finally { if (!slow.Task.IsCompleted) slow.Session.Stop(); }
+
     var blank = new EchoSession("blank", home);
     await blank.Task.WaitAsync(TimeSpan.FromSeconds(12));
     Check(blank.Exit == 255 && blank.Report.Contains("hint=NoText") && blank.Report.Contains("localCheck=passed")
@@ -151,7 +199,7 @@ try
             using var after = terminalFirst ? null : File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
             var history = (before ?? after)!;
             Check(history.CanWrite && history.CanRead, "independent file still open");
-            first.Session.Enqueue(WorkspaceProtocol.Resize(147, 42));
+            first.Session.Resize(147, 42);
             first.Write("A");
             second.Write("B");
             Check(await first.Expect("first:A") && await second.Expect("second:B"), "isolated channels");

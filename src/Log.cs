@@ -15,6 +15,7 @@ public static class Log
     private const int QueueCap = 2048;
     private static readonly object Gate = new();
     private static readonly ConcurrentQueue<(string Component, string Line)> Queue = new();
+    private static readonly AutoResetEvent HasWork = new(false);
     private static int _pending;
     private static long _dropped;
     private static int _workerStarted;
@@ -59,6 +60,7 @@ public static class Log
             }
             Queue.Enqueue((component, line));
             EnsureWorker();
+            HasWork.Set();
         }
         catch
         {
@@ -103,7 +105,7 @@ public static class Log
                     try { Append(item.Component, item.Line); }
                     finally { Interlocked.Decrement(ref _pending); }
                 }
-                if (n == 0) Thread.Sleep(15);
+                if (n == 0) HasWork.WaitOne();
             }
             catch
             {

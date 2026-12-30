@@ -19,6 +19,7 @@ public static class WorkspaceProtocol
     public const string Manual = "wtop:manual";
     public const string HintPrefix = "wtop:hint:";
     public const string Ready = "wtop:pty-ready";
+    public const string InputClosed = "wtop:input-closed";
     public const string Refused = "wtop:unsupported-command";
 
     public static ProcessStartInfo StartInfo(string directory, string sessionId, string profile, int cols, int rows)
@@ -56,7 +57,12 @@ public static class WorkspaceProtocol
             worker.StartInfo.ArgumentList[0] = CheckVerb;
             if (!(started = worker.Start())) return "start-failed";
             var output = worker.StandardOutput.ReadToEndAsync(token);
-            var status = worker.StandardError.ReadToEndAsync(token);
+            async Task DrainStatus()
+            {
+                while (await worker.StandardError.ReadLineAsync(token) is { } line)
+                    if (line == InputClosed) worker.StandardInput.Close();
+            }
+            var status = DrainStatus();
             await worker.StandardInput.BaseStream.WriteAsync(Input(Encoding.UTF8.GetBytes(InputMarker + "\r")), token);
             await worker.WaitForExitAsync(token);
             var text = await output.WaitAsync(token);
@@ -131,6 +137,20 @@ public static class WorkspaceProtocol
             spec.Exe.Equals("ssh.exe",StringComparison.OrdinalIgnoreCase)) return true;
         return Path.IsPathFullyQualified(spec.Exe) &&
                Path.GetFileName(spec.Exe).Equals("ssh.exe",StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool CanSetKeepAlive(SshCommandSpec? spec) => IsSsh(spec) &&
+        !spec!.Args.Any(a => a.Contains("ServerAliveInterval", StringComparison.OrdinalIgnoreCase) ||
+                             a.Contains("ServerAliveCountMax", StringComparison.OrdinalIgnoreCase));
+
+    // Opt-in only. Preserve the full original argument vector, including any custom keepalive.
+    public static SshCommandSpec WithKeepAlive(SshCommandSpec spec, bool enabled)
+    {
+        if (!enabled || !CanSetKeepAlive(spec)) return spec;
+        return new SshCommandSpec {
+            Exe = spec.Exe,
+            Args = ["-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6", ..spec.Args]
+        };
     }
 
     internal static SshCommandSpec Resolve(SshCommandSpec spec)

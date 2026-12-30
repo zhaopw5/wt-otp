@@ -1,0 +1,185 @@
+'use strict';
+
+// Offline test of the shipped xterm renderer. No credentials or remote sessions.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {pathToFileURL} = require('node:url');
+const {chromium} = require('playwright-core');
+const root = path.resolve(process.argv[2] || path.join(__dirname, '..'));
+
+async function check(browser) {
+  const page = await browser.newPage({viewport: {width: 1280, height: 760}, offline: true});
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('request', r => { if (r.url().startsWith('http')) errors.push(r.url()); });
+  await page.addInitScript(() => {
+    window.sent = [];
+    window.chrome ||= {};
+    window.chrome.webview = {
+      postMessage: m => sent.push(m),
+      addEventListener: (_, fn) => window.incoming = m => fn({data: m})
+    };
+  });
+  await page.goto(pathToFileURL(path.join(root, 'gui/Web/index.html')).href);
+  const send = m => page.evaluate(value => incoming(value), m);
+  const messages = type => page.evaluate(t => sent.filter(m => m.type === t), type);
+  const click = selector => page.locator(selector).click();
+  const pane = id => page.locator('.pane[data-id="' + id + '"]');
+  const rect = id => pane(id).boundingBox();
+  const flush = () => page.evaluate(() => new Promise(done =>
+    requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  const shot = async name => {
+    if (process.env.PANE_SHOTS) await page.screenshot({path: path.join(process.env.PANE_SHOTS, name + '.png')});
+  };
+  const profiles = ['alpha', 'beta', 'gamma', 'codes'].map(name => ({
+    name, account: 'demo', period: 30, canConnect: name !== 'codes'
+  }));
+  async function load(language) {
+    const bundle = JSON.parse(fs.readFileSync(path.join(root, 'locale', language + '.json')));
+    const labels = Object.fromEntries(Object.entries(bundle).filter(([k]) => k.startsWith('ui.'))
+      .map(([k, v]) => [k.slice(3), v]));
+    await send({type: 'profiles', profiles, language, labels});
+  }
+  const write = (id, value) => send({type: 'data', id, data: Buffer.from(value).toString('base64')});
+  async function open(id, name, placement = {}) {
+    await send({...placement, type: 'open', id, name});
+    await send({type: 'running', id});
+    await send({type: 'visible', id});
+    await write(id, 'Welcome to ' + name + '\r\n\x1b[32mdemo@' + name + '\x1b[0m $ ');
+    await flush();
+  }
+  async function drag(selector, x, y) {
+    const box = await page.locator(selector).boundingBox();
+    const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+    await page.mouse.move(cx, cy);
+    await page.mouse.down();
+    await page.mouse.move(cx + x, cy + y, {steps: 16});
+    await page.mouse.up();
+    await flush();
+  }
+
+  await load('zh');
+  await open('a', 'alpha');
+  await open('b', 'beta');
+  await click('#tabs .tab:first-child button:first-child');
+  await click('#splitX');
+  await shot('pick');
+  assert.equal(await page.locator('#picker [data-profile="codes"]').count(), 0);
+  await click('#picker [data-tab=b]');
+  await flush();
+  assert.equal((await messages('connect')).length, 0);
+  const original = await rect('a');
+  assert(Math.abs(original.width - (await rect('b')).width) <= 1);
+  await drag('.divider.x', -82, 0);
+  assert.equal((await rect('a')).width, original.width - 82);
+  await click('#splitY');
+  await click('#picker [data-profile=gamma]');
+  const connection = (await messages('connect')).at(-1);
+  assert.deepEqual(connection, {type: 'connect', anchor: 'b', placement: 'y', name: 'gamma'});
+  await open('c', 'gamma', connection);
+  const upper = await rect('b');
+  await drag('.divider.y', 0, 54);
+  assert.equal((await rect('b')).height, upper.height + 54);
+  const saved = await Promise.all(['a','b','c'].map(rect));
+  assert.equal(saved[1].x, saved[2].x);
+  assert(saved[1].y < saved[2].y && saved[0].x < saved[1].x);
+  await shot('nested');
+  for (const id of ['a','b','c']) {
+    await pane(id).locator('.surface').click();
+    await page.keyboard.insertText('into-' + id);
+    assert.deepEqual((await messages('input')).at(-1), {type: 'input', id, data: 'into-' + id});
+  }
+  await send({type: 'paste', id: 'a', data: 'late-paste'});
+  assert.equal((await messages('input')).length, 3);
+  await page.keyboard.press('F11');
+  await flush();
+  assert.equal((await rect('c')).width, 1280);
+  assert.equal(await rect('a'), null);
+  assert.equal((await messages('fullscreen')).at(-1).enabled, true);
+  const start = (await messages('ack')).length;
+  const before = (await messages('resize')).length;
+  for (let i = 0; i < 32; i++) await write('a', 'background ' + i + '\r\n');
+  await page.waitForFunction(n => sent.filter(m => m.type === 'ack').length >= n + 32, start);
+  await page.setViewportSize({width: 1440, height: 900});
+  await flush();
+  assert((await messages('resize')).slice(before).every(m => m.id === 'c'));
+  await shot('solo');
+  await page.keyboard.press('Control+Tab');
+  await flush();
+  assert.equal((await rect('a')).width, 1440);
+  assert(await page.evaluate(() => tabs.get('a').term.buffer.active.getLine(32).translateToString().includes('background 31')));
+  await page.keyboard.press('Escape');
+  assert.equal((await messages('input')).at(-1).data, '\x1b');
+  await click('#screenGroup');
+  await flush();
+  assert.equal(await page.locator('.divider').count(), 2);
+  await shot('fullgroup');
+  await page.keyboard.press('F11');
+  await page.setViewportSize({width: 1280, height: 760});
+  await flush();
+  assert.deepEqual(await Promise.all(['a','b','c'].map(rect)), saved);
+  assert.deepEqual((await messages('fullscreen')).map(m => m.enabled), [true, false]);
+  await page.locator('#tabs .tab:nth-child(2) button:first-child').dblclick();
+  await flush();
+  assert.equal((await rect('b')).width, 1280);
+  await click('#restore');
+  await page.keyboard.press('Shift+F11');
+  await flush();
+  assert.equal(await page.locator('.divider').count(), 2);
+  await page.keyboard.press('F11');
+  await page.locator('.divider.x').dblclick();
+  await flush();
+  assert.equal((await rect('a')).width, original.width);
+  await page.locator('.divider.x').press('ArrowRight');
+  await flush();
+  assert.equal((await rect('a')).width, original.width + 16);
+  await click('#splitY');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#picker').isVisible(), false);
+  await load('en');
+  await page.setViewportSize({width: 760, height: 480});
+  await flush();
+  await shot('small');
+  assert(await page.evaluate(() => [...document.querySelectorAll('.bar,.paneHead')].every(el => el.scrollWidth <= el.clientWidth)));
+  await drag('.divider.x', -800, 0);
+  assert((await rect('a')).width >= 184);
+  await click('#splitX');
+  assert.equal(await page.locator('#picker').isVisible(), false);
+  assert.equal((await messages('connect')).length, 1);
+  await page.setViewportSize({width: 1280, height: 760});
+  await pane('c').locator('.surface').click();
+  await send({type: 'exit', id: 'c', code: 255, hint: 'Reset', report: 'safe'});
+  await click('#retry');
+  const retry = (await messages('connect')).at(-1);
+  assert.equal(retry.placement, 'replace');
+  await open('d', 'gamma', retry);
+  assert.equal(await rect('c'), null);
+  assert.equal((await rect('d')).x, (await rect('b')).x);
+  await pane('d').locator('.paneHead button:nth-child(2)').click();
+  await flush();
+  assert.equal(await rect('b'), null);
+  assert.equal((await messages('close')).length, 0);
+  await click('#tabs .tab:first-child button:first-child');
+  await click('#disconnect');
+  assert.equal((await messages('close')).at(-1).id, 'a');
+  await send({type:'closed', id:'a'});
+  await flush();
+  assert.equal(await page.locator('.divider').count(), 0);
+  assert.equal(await page.evaluate(() => active), 'b');
+  assert.equal(await page.locator('.xterm').count(), 3);
+  await click('#fullscreen');
+  for (const id of ['b','c','d']) await send({type:'closed', id});
+  assert.equal(await page.locator('.xterm').count(), 0);
+  assert.equal((await messages('fullscreen')).at(-1).enabled, false);
+  assert.equal(await page.locator('#desk').isVisible(), true);
+  assert.deepEqual(errors, []);
+  console.log('PASS offline tabs, nested splits, resizing, input isolation, hidden output, full screen, retry, detach and cleanup');
+}
+
+(async () => {
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM});
+  try { await check(browser); }
+  finally { await browser.close(); }
+})().catch(error => { console.error(error); process.exitCode = 1; });

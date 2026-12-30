@@ -4,7 +4,7 @@ const $ = selector => document.querySelector(selector);
 const web = window.chrome.webview;
 const post = (type, fields = {}) => web.postMessage({type, ...fields});
 const tabs = new Map();
-let active = null, selected = '', labels = {}, profiles = [], hideNotice, resizeFrame;
+let active = null, selected = '', labels = {}, profiles = [], hideNotice, countdownTimer, nextNumber = 1;
 const label = key => labels[key] || key;
 const text = (selector, value) => { $(selector).textContent = value; };
 const profile = () => profiles.find(p => p.name === selected);
@@ -37,6 +37,7 @@ function notice(key) {
   hideNotice = setTimeout(() => $('#notice').hidden = true, 3100);
 }
 function loadProfiles(m) {
+  closePicker();
   labels = m.labels;
   profiles = m.profiles;
   document.documentElement.lang = m.language;
@@ -62,13 +63,14 @@ function drawList() {
   text('#count', profiles.length);
   const list = $('#list');
   list.replaceChildren();
+  const running = new Map();
+  for (const tab of tabs.values()) if (!tab.ended) running.set(tab.name, tab.state);
   for (const p of profiles) {
     if (![p.name,p.account,p.issuer].join(' ').toLowerCase().includes(query)) continue;
     const b = button(p.name, () => { selected = p.name; activate(null); });
     b.append(icon('server'), span(p.name));
     if (!active && p.name === selected) b.className = 'selected';
-    const sessions = [...tabs.values()].filter(tab => tab.name === p.name && !tab.ended);
-    if (sessions.length) b.append(span('', 'dot ' + sessions[0].state));
+    if (running.has(p.name)) b.append(span('', 'dot ' + running.get(p.name)));
     list.append(b);
   }
   if (!list.childElementCount) {
@@ -105,16 +107,28 @@ function countdown() {
 function drawTabs() {
   $('#home').classList.toggle('selected', !active);
   const strip = $('#tabs');
-  strip.replaceChildren();
   for (const [id, tab] of tabs) {
-    const el = document.createElement('div');
+    if (!tab.strip) {
+      const el = document.createElement('div');
+      const select = button(tab.name, () => activate(id));
+      select.ondblclick = () => toggleScreen(id);
+      select.append(span('', 'dot'), span(tab.name), span(String(tab.number), 'index'));
+      const close = button('', () => post('close', {id}));
+      close.append(icon('close'));
+      el.append(select, close);
+      strip.append(el);
+      tab.strip = el;
+    }
+    const el = tab.strip;
     el.className = 'tab' + (id === active ? ' selected' : '');
-    const select = button(tab.name + ' · ' + label(tab.state), () => activate(id));
-    select.append(span('', 'dot ' + tab.state),span(tab.name));
-    const close = button(label('close') + ' ' + tab.name, () => post('close', {id}));
-    close.append(icon('close'));
-    el.append(select,close);
-    strip.append(el);
+    if (active && id !== active && layout.root(id) === layout.root(active)) el.classList.add('sibling');
+    const [select, close] = el.children;
+    const caption = label('tab').replace('{0}', tab.number) + ' · ' + tab.name;
+    select.title = caption + ' · ' + label(tab.state);
+    select.setAttribute('aria-label', select.title);
+    select.firstChild.className = 'dot ' + tab.state;
+    close.title = label('close') + ' · ' + caption;
+    close.setAttribute('aria-label', close.title);
   }
   $('#tabs .selected')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
 }
@@ -122,21 +136,28 @@ function render() {
   drawList();
   drawTabs();
   const tab = tabs.get(active);
-  if (!tab) document.body.classList.remove('expanded');
+  if (!tab) {
+    setScreen('');
+    document.body.classList.remove('expanded');
+  }
+  clearInterval(countdownTimer);
+  if (!tab && profile()?.period > 0) countdownTimer = setInterval(countdown, 1000);
   $('#expand').hidden = !tab;
   $('#expand').title = label(document.body.classList.contains('expanded') ? 'showSidebar' : 'hideSidebar');
   $('#expand').setAttribute('aria-label', $('#expand').title);
   $('#desk').hidden = Boolean(tab);
   $('#work').hidden = !tab;
-  for (const [id, item] of tabs) item.pane.hidden = id !== active;
-  if (!tab) { desk(); return; }
+  for (const item of tabs.values()) describePane(item);
+  if (!tab) { positionPanes(); desk(); return; }
+  text('#screenName', tab.name);
+  $('#screenGroup').hidden = !layout.leaves.get(active).parent;
+  text('#screenGroup span', label(screenMode === 'single' ? 'showGroup' : 'showOne'));
   $('.bar .dot').className = 'dot ' + tab.state;
   const manual = tab.mode === 'manual' && tab.state === 'running';
   text('#state', label(manual ? 'manual' : tab.state));
-  $('#pending').hidden = tab.ended || (tab.visible && tab.state !== 'checking');
-  text('#pending span', label(tab.state === 'checking' ? 'checking' : 'pending'));
   $('#paste').disabled = tab.ended || tab.state === 'checking';
   text('#disconnect span', label(tab.ended ? 'close' : 'disconnect'));
+  $('#disconnect').title = label(tab.ended ? 'close' : 'disconnect') + ' · ' + tab.name;
   $('.exit').hidden = !tab.ended;
   if (tab.ended) {
     let message = label(tab.reason || (tab.code === 0 ? 'complete' : 'exitFailure'));
@@ -150,25 +171,15 @@ function render() {
     $('#diagnostics').hidden = !tab.report || tab.state !== 'failed';
     $('#retry').hidden = !profiles.some(p => p.name === tab.name && p.canConnect);
   }
-  fit();
+  positionPanes();
+  scheduleLayout();
 }
-function fit() {
-  cancelAnimationFrame(resizeFrame);
-  resizeFrame = requestAnimationFrame(() => {
-    const tab = tabs.get(active);
-    if (!tab || !tab.pane.clientWidth || !tab.pane.clientHeight) return;
-    const size = tab.fit.proposeDimensions();
-    if (!size) return;
-    const cols = Math.min(512, size.cols), rows = Math.min(240, size.rows);
-    if (tab.term.cols === cols && tab.term.rows === rows) return;
-    tab.term.resize(cols, rows);
-    if (!tab.ended) post('resize', {id: active, cols, rows});
-  });
-}
-function activate(id) {
+function activate(id, focus = true) {
+  if (id && !tabs.has(id)) return;
+  if (id !== active) closePicker();
   active = id;
   render();
-  if (id) tabs.get(id).term.focus();
+  if (id && focus) tabs.get(id).term.focus();
 }
 function copy() {
   const selection = tabs.get(active)?.term.getSelection();
@@ -180,9 +191,8 @@ function paste() {
   if (active && !tabs.get(active).ended) post('paste', {id: active});
 }
 function openTab(m) {
-  const pane = document.createElement('div');
-  pane.className = 'pane';
-  $('#panes').append(pane);
+  if (tabs.has(m.id)) return;
+  closePicker();
   const term = new Terminal({
     cols: 100, rows: 30, cursorBlink: true, cursorStyle: 'bar', scrollback: 5000,
     fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace', fontSize: 15,
@@ -192,10 +202,14 @@ function openTab(m) {
   });
   const addon = new FitAddon.FitAddon();
   term.loadAddon(addon);
-  const tab = {name: m.name, state: 'starting', pane, term, fit: addon, ended: false};
-  tabs.set(m.id,tab);
+  const tab = {id: m.id, number: nextNumber++, name: m.name, state: 'starting', term, fit: addon, ended: false};
+  tabs.set(m.id, tab);
+  layout.add(m.id);
+  if (m.placement !== 'replace' || tabs.get(m.anchor)?.ended)
+    layout.place(m.anchor, m.id, m.placement);
+  createPane(tab);
   $('#work').hidden = false;
-  term.open(pane);
+  term.open(tab.surface);
   // Remote output never controls the system clipboard, window title or file links.
   term.parser.registerOscHandler(52, () => true);
   term.parser.registerOscHandler(8, () => true);
@@ -218,7 +232,8 @@ function receive({data: m}) {
   if (!tab) return;
   switch (m.type) {
     case 'data':
-      tab.term.write(Uint8Array.from(atob(m.data), c => c.charCodeAt(0)), () => post('ack', {id:m.id}));
+      tab.term.write(Uint8Array.fromBase64 ? Uint8Array.fromBase64(m.data) :
+        Uint8Array.from(atob(m.data), c => c.charCodeAt(0)), () => post('ack', {id:m.id}));
       return;
     case 'paste':
       if (active === m.id && !tab.ended) { tab.term.focus(); tab.term.paste(m.data); }
@@ -229,7 +244,8 @@ function receive({data: m}) {
       break;
     case 'visible':
       tab.visible = true;
-      break;
+      describePane(tab);
+      return;
     case 'running':
       tab.mode = m.mode;
       tab.state = 'running';
@@ -245,12 +261,18 @@ function receive({data: m}) {
       tab.report = m.report;
       break;
     case 'closed': {
+      closePicker();
+      const neighbor = layout.remove(m.id);
       const ids = [...tabs.keys()];
       const index = ids.indexOf(m.id);
       tabs.delete(m.id);
       tab.term.dispose();
       tab.pane.remove();
-      if (active === m.id) return activate(ids[index + 1] || ids[index - 1] || null);
+      tab.strip.remove();
+      if (active === m.id) {
+        setScreen('');
+        return activate(neighbor || ids[index + 1] || ids[index - 1] || null);
+      }
       break;
     }
   }
@@ -261,6 +283,11 @@ $('#expand').onclick = () => {
   document.body.classList.toggle('expanded');
   activate(active);
 };
+$('#splitX').onclick = () => chooseSplit('x');
+$('#splitY').onclick = () => chooseSplit('y');
+$('#fullscreen').onclick = () => toggleScreen(active);
+$('#screenGroup').onclick = () => toggleScreen(active, screenMode === 'single');
+$('#restore').onclick = () => { setScreen(''); activate(active); };
 $('#home').onclick = () => activate(null);
 $('#filter').oninput = drawList;
 $('#filter').onkeydown = e => { if (e.key === 'Enter') $('#list button')?.click(); };
@@ -271,7 +298,7 @@ $('#diagnostics').onclick = () => {
   const report = tabs.get(active)?.report;
   if (report) post('copy', {data: report});
 };
-$('#retry').onclick = () => post('connect', {name: tabs.get(active).name});
+$('#retry').onclick = () => post('connect', {name: tabs.get(active).name, anchor: active, placement: 'replace'});
 document.querySelectorAll('[data-action]').forEach(el => {
   el.onclick = () => post(el.dataset.action, {name: selected});
 });
@@ -281,19 +308,55 @@ document.addEventListener('paste', e => {
   e.stopImmediatePropagation();
   paste();
 }, true);
+document.addEventListener('pointerdown', e => {
+  if (!$('#picker').hidden && !e.target.closest('#picker,#splitX,#splitY')) closePicker();
+}, true);
+document.addEventListener('focusin', e => {
+  if (!$('#picker').hidden && !e.target.closest('#picker,#splitX,#splitY')) closePicker();
+});
 document.addEventListener('keydown', e => {
+  if (!$('#picker').hidden) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closePicker();
+      tabs.get(active)?.term.focus();
+      return;
+    }
+    if (['ArrowUp', 'ArrowDown'].includes(e.key)) {
+      const buttons = [...$('#picker').querySelectorAll('button')];
+      const step = e.key === 'ArrowUp' ? -1 : 1;
+      e.preventDefault();
+      buttons[(buttons.indexOf(e.target) + step + buttons.length) % buttons.length].focus();
+      return;
+    }
+  }
+  if (e.key === 'F11' && active && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.repeat) {
+      if (screenMode && !e.shiftKey) $('#restore').click();
+      else toggleScreen(active, e.shiftKey);
+    }
+    return;
+  }
   if (e.ctrlKey && e.shiftKey && e.code === 'KeyF') {
     e.preventDefault();
+    e.stopPropagation();
+    if (screenMode) $('#restore').click();
     if (document.body.classList.contains('expanded')) $('#expand').click();
     $('#filter').select();
   }
   if (e.ctrlKey && e.key === 'Tab' && tabs.size) {
     e.preventDefault();
-    const keys = [null,...tabs.keys()];
+    e.stopPropagation();
+    const keys = [...tabs.keys()];
+    if (!screenMode) keys.unshift(null);
     activate(keys[(keys.indexOf(active) + (e.shiftKey ? -1 : 1) + keys.length) % keys.length]);
+    if (screenMode) showScreenTools();
   }
 }, true);
-new ResizeObserver(fit).observe($('#panes'));
-setInterval(countdown,1000);
+window.addEventListener('blur', finishDrag);
+new ResizeObserver(scheduleLayout).observe($('#panes'));
 web.addEventListener('message', receive);
 post('ready');

@@ -88,6 +88,13 @@ internal sealed class PtyRunner : IDisposable
     public (int Columns, int Rows)? WorkspaceSize { get; init; }
     private volatile int _pendingSize;
     private volatile bool _pipeClosed;
+    private AutoResetEvent? _workspaceChanged;
+
+    private sealed class ChildExit : WaitHandle
+    {
+        public ChildExit(IntPtr process)
+            => SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(process, ownsHandle: false);
+    }
 
     public int Run(string commandLine, int pollMs = 200)
     {
@@ -100,7 +107,7 @@ internal sealed class PtyRunner : IDisposable
             _consoleOut = Native.GetStdHandle(Native.STD_OUTPUT_HANDLE);
             _cols = (short)dimensions.Columns;
             _rows = (short)dimensions.Rows;
-            pollMs = 60;
+            _workspaceChanged = new AutoResetEvent(false);
         }
         else EnterRawMode();
 
@@ -203,17 +210,7 @@ internal sealed class PtyRunner : IDisposable
             outThread.Start();
             inThread.Start();
 
-            uint waitResult;
-            while ((waitResult = Native.WaitForSingleObject(_hProcess, (uint)pollMs)) == Native.WAIT_TIMEOUT)
-            {
-                if (_pipeClosed)
-                {
-                    Native.TerminateProcess(_hProcess,130);
-                    waitResult = Native.WaitForSingleObject(_hProcess,1000);
-                    break;
-                }
-                SyncResize();
-            }
+            uint waitResult = WaitForChild(pollMs);
             // WAIT_OBJECT_0(0) 才是“子进程已退出”；WAIT_FAILED(0xFFFFFFFF) 或其它值 → 等待失败（本地错误，不按退出码处理）。
             WaitFailed = waitResult != 0;
             uint exitCodeOut = 0;
@@ -225,6 +222,9 @@ internal sealed class PtyRunner : IDisposable
             if (WorkspaceSize.HasValue)
             {
                 _closing = true;
+                // Ask the parent to close only stdin, waking the blocking reader.
+                // Keep the output and diagnostics pipes alive through the final frame.
+                try { Console.Error.WriteLine(WorkspaceProtocol.InputClosed); } catch (IOException) { }
                 // The output thread must still be draining during close, including the final frame.
                 if (!released && !WaitFailed) CloseConsole();
             }
@@ -328,6 +328,43 @@ internal sealed class PtyRunner : IDisposable
         }
     }
 
+    private uint WaitForChild(int pollMs)
+    {
+        if (_workspaceChanged == null)
+        {
+            uint result;
+            while ((result = Native.WaitForSingleObject(_hProcess, (uint)pollMs)) == Native.WAIT_TIMEOUT)
+                SyncResize();
+            return result;
+        }
+        using var child = new ChildExit(_hProcess);
+        WaitHandle[] signals = [child, _workspaceChanged];
+        int retry = 0;
+        while (true)
+        {
+            int signaled = WaitHandle.WaitAny(signals, retry == 0 ? Timeout.Infinite : 120);
+            if (signaled == 0) return 0;
+            if (_pipeClosed)
+            {
+                Native.TerminateProcess(_hProcess, 130);
+                return Native.WaitForSingleObject(_hProcess, 1000);
+            }
+            if (signaled == 1) retry = 0;
+            if (SyncResize()) retry = 0;
+            else if (++retry > 2)
+            {
+                Log.Warn("wtop", "console resize failed after two retries");
+                retry = 0;
+            }
+        }
+    }
+
+    private void WakeWorkspace()
+    {
+        try { _workspaceChanged?.Set(); }
+        catch (ObjectDisposedException) { }
+    }
+
     private void WorkspaceInputPump()
     {
         try
@@ -335,19 +372,19 @@ internal sealed class PtyRunner : IDisposable
             using var input = Console.OpenStandardInput();
             while (!_closing)
             {
-                if (!Native.PeekNamedPipe(_consoleIn,IntPtr.Zero,0,IntPtr.Zero,out var available,IntPtr.Zero))
-                    break;
-                if (available == 0) { Thread.Sleep(12); continue; }
                 var frame = WorkspaceProtocol.Read(input);
+                if (_closing) break;
                 if (frame.Data is null)
                 {
                     _pendingSize = frame.Columns << 16 | frame.Rows;
+                    WakeWorkspace();
                     continue;
                 }
                 UserInputSeen = true;
                 if (!WriteInput(frame.Data).IsComplete) { InputReadFailed = true; break; }
             }
         }
+        catch (EndOfStreamException) { }
         catch (Exception ex) when (ex is IOException or InvalidDataException or ObjectDisposedException)
         {
             InputReadFailed = !_closing;
@@ -355,6 +392,7 @@ internal sealed class PtyRunner : IDisposable
         finally
         {
             _pipeClosed = true;
+            WakeWorkspace();
             SignalInputEnded(InputReadFailed ? "read-failed" : "eof");
         }
     }
@@ -420,7 +458,7 @@ internal sealed class PtyRunner : IDisposable
 
                 if (!ok || written <= 0)
                 {
-                    if (WorkspaceSize.HasValue) _pipeClosed = true;
+                    if (WorkspaceSize.HasValue) { _pipeClosed = true; WakeWorkspace(); }
                     return;
                 }
                 offset += written;
@@ -442,14 +480,15 @@ internal sealed class PtyRunner : IDisposable
         return (_cols, _rows);
     }
 
-    private void SyncResize()
+    private bool SyncResize()
     {
-        if (_hPC == IntPtr.Zero) return;
+        if (_hPC == IntPtr.Zero) return true;
         var (c, r) = QueryConsoleSize();
-        if (c == _cols && r == _rows) return;
+        if (c == _cols && r == _rows) return true;
+        if (!Conpty.Resize(_hPC, new Native.COORD(c, r))) return false;
         _cols = c;
         _rows = r;
-        Conpty.Resize(_hPC, new Native.COORD(c, r));
+        return true;
     }
 
     private void EnterRawMode()
@@ -523,6 +562,7 @@ internal sealed class PtyRunner : IDisposable
         _disposed = true;
         _closing = true;
         if (ReferenceEquals(_active, this)) _active = null;
+        _workspaceChanged?.Dispose();
 
         CloseConsole();
         if (_hInWrite != IntPtr.Zero) { Native.CloseHandle(_hInWrite); _hInWrite = IntPtr.Zero; }

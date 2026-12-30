@@ -68,6 +68,7 @@ public static class Diag
     private static readonly JsonSerializerOptions JsonOpts = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
 
     private static readonly ConcurrentQueue<(string Sid, string Line)> Queue = new();
+    private static readonly AutoResetEvent HasWork = new(false);
     private static int _queued;
     private static int _dropped;
     private static int _workerStarted;
@@ -86,6 +87,10 @@ public static class Diag
     public static string NewSessionId() => "s-" + Guid.NewGuid().ToString("N")[..8];
 
     public static bool IsValidSessionId(string? s) => !string.IsNullOrEmpty(s) && SessionRe.IsMatch(s!);
+
+    // The desktop lives across many short-lived workers. Queued records already
+    // contain their timestamps, so a finished tab needs no in-memory clock.
+    public static void ReleaseSessionClock(string id) => SessionStart.TryRemove(id, out _);
 
     /// <summary>会话内单调时钟（毫秒，自该 session 首个事件起）。只在本进程内有意义；跨进程用 tsUtc。</summary>
     internal static long ElapsedMs(string sessionId)
@@ -206,6 +211,7 @@ public static class Diag
 
             Queue.Enqueue((sid, JsonSerializer.Serialize(d, JsonOpts)));
             EnsureWorker();
+            HasWork.Set();
         }
         catch
         {
@@ -242,13 +248,11 @@ public static class Diag
             {
                 try
                 {
-                    if (!WorkerPausedForTest)
-                    {
-                        while (Queue.TryDequeue(out var item)) WriteRecord(item.Sid, item.Line);
-                    }
+                    if (WorkerPausedForTest) { Thread.Sleep(25); continue; }
+                    while (Queue.TryDequeue(out var item)) WriteRecord(item.Sid, item.Line);
+                    HasWork.WaitOne();
                 }
-                catch { }
-                Thread.Sleep(25);
+                catch { Thread.Sleep(25); }
             }
         }) { IsBackground = true, Name = "wtop-diag" };
         t.Start();

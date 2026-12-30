@@ -12,6 +12,8 @@ internal sealed class MainForm : Form
     private readonly bool _openNew;
     private readonly string? _connect, _edit;
     private bool _ready, _quitting;
+    private Rectangle _windowBounds;
+    private FormWindowState _windowState;
 
     public MainForm(bool openNew, string? connectName, string? editName)
     {
@@ -37,6 +39,34 @@ internal sealed class MainForm : Form
                 FailView();
             }
         };
+    }
+
+    private void SetFullScreen(bool enabled)
+    {
+        if (enabled == (FormBorderStyle == FormBorderStyle.None)) return;
+        SuspendLayout();
+        try
+        {
+            if (enabled)
+            {
+                var screen = Screen.FromControl(this);
+                _windowState = WindowState;
+                _windowBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+                WindowState = FormWindowState.Normal;
+                FormBorderStyle = FormBorderStyle.None;
+                Bounds = screen.Bounds;
+            }
+            else
+            {
+                WindowState = FormWindowState.Normal;
+                FormBorderStyle = FormBorderStyle.Sizable;
+                if (!Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(_windowBounds)))
+                    _windowBounds.Location = Screen.FromControl(this).WorkingArea.Location;
+                Bounds = _windowBounds;
+                WindowState = _windowState;
+            }
+        }
+        finally { ResumeLayout(true); }
     }
 
     private void FailView()
@@ -135,6 +165,9 @@ internal sealed class MainForm : Form
             if (!_ready) return;
             switch (type)
             {
+                case "fullscreen":
+                    SetFullScreen(root.GetProperty("enabled").GetBoolean());
+                    return;
                 case "add": Edit(null); return;
                 case "import": Import(); return;
                 case "refresh": RefreshProfiles(); Notify("refreshed"); return;
@@ -169,7 +202,7 @@ internal sealed class MainForm : Form
                     {
                         int cols = Number("cols"), rows = Number("rows");
                         if (WorkspaceProtocol.ValidSize(cols, rows))
-                            session.Enqueue(WorkspaceProtocol.Resize(cols, rows));
+                            session.Resize(cols, rows);
                     }
                     else if (type == "paste")
                     {
@@ -190,7 +223,7 @@ internal sealed class MainForm : Form
                     return;
                 case "edit": case "delete": case "code": case "connect":
                     if (GetProfile(name) is not { } p) { RefreshProfiles(); Notify("missing"); return; }
-                    if (type == "connect") Connect(p);
+                    if (type == "connect") Connect(p, TextOf("anchor"), TextOf("placement"));
                     else if (type == "edit") Edit(p);
                     else if (type == "code")
                     {
@@ -214,13 +247,16 @@ internal sealed class MainForm : Form
         }
     }
 
-    private void Connect(Profile p)
+    private void Connect(Profile p, string anchor = "", string placement = "")
     {
         if (!WorkspaceProtocol.IsSsh(SshCommandLine.TryParse(p.BuildDefaultCommand())))
         { Notify("unsupported"); return; }
         var tab = new TabSession(p.Name, AppContext.BaseDirectory, Send, id => _sessions.Remove(id));
         _sessions.Add(tab.Id, tab);
-        Send(new { type = "open", id = tab.Id, name = p.Name });
+        // Echo the placement with its own result. Several opens may be in flight at once.
+        if (!Diag.IsValidSessionId(anchor) || placement is not ("x" or "y" or "replace"))
+            anchor = placement = "";
+        Send(new { type = "open", id = tab.Id, name = p.Name, anchor, placement });
         _ = tab.RunAsync(100, 30);
     }
 

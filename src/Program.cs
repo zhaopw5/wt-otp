@@ -324,7 +324,7 @@ public static class Program
                         Source = "process", Action = "stop", Reason = "unsupported-command" });
                     return 2;
                 }
-                spec = WorkspaceProtocol.Resolve(spec!);
+                spec = WorkspaceProtocol.WithKeepAlive(WorkspaceProtocol.Resolve(spec!), profile.DesktopKeepAlive);
             }
             if (spec is null)
             {
@@ -370,7 +370,7 @@ public static class Program
         bool interactive = kind == CommandKind.InteractiveSsh;
         bool autoFill = decision.AutoFill;   // R2：命令类型 / 自动填充 / 自动重试 分开；未验证配置 → 只手动连接
 
-        // Desktop sessions inherit the user's OpenSSH configuration without injecting overrides.
+        // Do not change the options after the effective configuration check.
         var baseCommand = commandLine;
 
         // 节点择优：docs/02 起暂停（不再自动选点；档案旧选项保留用于迁移提示；不再写 logs\ssh-node-pick-*.cfg）。
@@ -490,7 +490,13 @@ public static class Program
             {
                 tickTimer = new System.Threading.Timer(_ =>
                 {
-                    try { injector.Tick(); } catch { /* 定时器回调不能抛 */ }
+                    try
+                    {
+                        injector.Tick();
+                        // Later output still reaches Feed. A completed login needs no timer.
+                        if (!flow.StillObservingAuth) tickTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                    }
+                    catch { }
                 }, null, 50, 50);
             }
 

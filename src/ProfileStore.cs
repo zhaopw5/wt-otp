@@ -19,6 +19,9 @@ public sealed class Profile
     /// <summary>完整命令行，例如 "ssh lxplus"。为空则用 Host/User 拼。</summary>
     public string? Command { get; set; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool DesktopKeepAlive { get; set; }
+
     /// <summary>
     /// 登录密码。为空表示不禁用自动填密码，仍由用户自己敲。
     /// 和种子一起存在 DPAPI 加密的档案文件里。

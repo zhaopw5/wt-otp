@@ -214,10 +214,6 @@ internal static class Native
     public static extern uint GetConsoleOutputCP();
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool PeekNamedPipe(IntPtr pipe, IntPtr buffer, uint length,
-        IntPtr read, out uint available, IntPtr remaining);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool TerminateProcess(IntPtr process, uint code);
 
     public static string LastError(string api)
